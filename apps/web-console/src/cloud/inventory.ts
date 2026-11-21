@@ -10,7 +10,7 @@ export const lifecycleName = {
 };
 export function projectConnection(p: InventoryProject) {
   if (p.realConnectedCount > 0) return '真实在线';
-  if (p.lifecycle === 'COMPLETED') return '待接入Cloud · 设备档案待补充';
+  if (p.lifecycle === 'COMPLETED') return '待接入云端 · 设备档案待补充';
   return '规划/预开发 · 尚未真实接入';
 }
 export function assetSource(a: AssetDevice) {
@@ -19,7 +19,7 @@ export function assetSource(a: AssetDevice) {
   if (a.runtimeSource === 'REAL')
     return a.connectivity === 'MQTT_CONNECTED' ? '真实运行源 · 真实在线' : '真实运行源 · 离线';
   if (a.runtimeSource === 'TEST') return '测试运行源';
-  return '待接入Cloud';
+  return '待接入云端';
 }
 export function inventorySummary(
   projects: InventoryProject[],

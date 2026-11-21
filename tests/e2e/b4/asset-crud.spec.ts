@@ -32,7 +32,9 @@ test('真实 Keycloak 浏览器：资产与 Equipment 完整业务 CRUD（新建
   const editForm = page.locator('.workspace-modal');
   await editForm.getByLabel('类型').selectOption('GANTRY');
   await editForm.getByRole('button', { name: '保存' }).click();
-  await expect(page.getByTestId('asset-detail')).toContainText('GANTRY');
+  // R9-UX: the value stays GANTRY (API/DB); the page shows the Chinese name, never the raw enum.
+  await expect(page.getByTestId('asset-detail')).toContainText('门式起重机');
+  await expect(page.getByTestId('asset-detail')).not.toContainText('GANTRY');
   await expect(page.getByTestId('asset-detail')).toContainText('v2');
 
   // 5-7. 位置闭环（Q4-QA-R1）：fixture 不再种入任何位置。资产详情 → 移动提示无可用位置 → 位置中心

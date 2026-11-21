@@ -29,7 +29,7 @@ it('separates real inventory, simulation sources and completed projects awaiting
     simulationOnline: 10,
     realOnline: 0,
   });
-  expect(projectConnection(projects[6]!)).toBe('待接入Cloud · 设备档案待补充');
+  expect(projectConnection(projects[6]!)).toBe('待接入云端 · 设备档案待补充');
   expect(projectConnection(projects[6]!)).not.toContain('离线');
   expect(assetSource(assets[0]!)).toBe('规划模拟 · 模拟在线');
   assets[0]!.runtimeSource = 'REAL';

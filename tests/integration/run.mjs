@@ -314,7 +314,7 @@ async function assetModeCheck() {
     await expect(page.getByTestId('inventory-project')).toHaveCount(9);
     const completed = page.getByTestId('inventory-project').filter({ hasText: '已完成' });
     await expect(completed).toHaveCount(3);
-    for (const card of await completed.all()) { await expect(card).toContainText('待接入Cloud'); await expect(card).not.toContainText('OFFLINE'); }
+    for (const card of await completed.all()) { await expect(card).toContainText('待接入云端'); await expect(card).not.toContainText('OFFLINE'); }
     // The legacy Inventory /devices page is no longer a sidebar entry (the sidebar
     // now exposes the formal asset center /assets), so reach it directly to keep
     // its 10 simulated-device counter-assertion intact.
