@@ -1,0 +1,28 @@
+{
+ "errors": [],
+ "overflow": {
+  "1920x1080": 0,
+  "1672x941": 0,
+  "1440x900": 0,
+  "1366x768": 0,
+  "1280x800": 0,
+  "1280x720": 0,
+  "375x812": 0,
+  "390x844": 0
+ },
+ "perf": {
+  "selectFeedbackP50ms": 20,
+  "selectFeedbackP95ms": 34,
+  "heapBeforeMB": 19.94,
+  "heapAfterMB": 23.15,
+  "nodesAfter": {
+   "sel": 0,
+   "card": 0,
+   "all": 608
+  },
+  "wheelFrameMs": {
+   "p50": 16.7,
+   "p95": 16.8
+  }
+ }
+}
