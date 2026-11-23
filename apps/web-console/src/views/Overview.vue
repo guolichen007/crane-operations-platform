@@ -13,7 +13,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { useOperations } from '../stores/operations';
 import { sceneProvider } from '../scene/provider';
 import { homeMetrics, homeKpis, hasLocation, homeDataState, hasNumbers, scopeLabel, demoAttention, type HomeDataState } from '../scene/home-metrics';
-import { summaryKpis, summaryAttention, WINDOW_LABEL } from '../scene/home-summary';
+import { summaryKpis, summaryAttention, atlasKpis, WINDOW_LABEL } from '../scene/home-summary';
 import { useOperationsSummary, summaryController } from '../scene/use-operations-summary';
 import { formatCloudTime } from '../cloud/format';
 import { cloudMode, type AlarmWindow } from '../cloud/api';
@@ -28,6 +28,10 @@ import RegionNavPanel from './overview/RegionNavPanel.vue';
 import SpatialStage2D from './overview/SpatialStage2D.vue';
 import { useHomeUrlSync } from './overview/useHomeUrlSync';
 const SpatialStage3D = defineAsyncComponent(() => import('./overview/SpatialStage3D.vue'));
+// R13: the R12 ice-blue atlas (own chunk + static image layers under public/atlas/r12, no WebGL).
+const R12AtlasStage = defineAsyncComponent(() => import('./overview/atlas/R12AtlasStage.vue'));
+import AtlasAlarmSummary from './overview/atlas/AtlasAlarmSummary.vue';
+import './overview/atlas/atlas.css';
 
 const store = useOperations();
 const route = useRoute();
@@ -61,12 +65,19 @@ watch(summary, (s) => (store.reviewIds = new Set(s?.metrics.real.pendingReviewAs
 // Demo: KPI / Attention base set = source ∩ displayed region over local fixtures (H1-R1-2).
 const metrics = computed(() => (demo && hasNumbers(dataState.value) ? homeMetrics(store.scopedProjects, store.scopedDevices) : null));
 const plannedDevices = computed(() => store.scopedProjects.filter((p) => p.dataSource === 'real').reduce((s, p) => s + p.quantity, 0));
-const kpis = computed(() => (demo ? homeKpis('demo', metrics.value, null, plannedDevices.value) : summaryKpis(summary.value)));
 const attentionRows = computed(() => (demo ? demoAttention(metrics.value) : summaryAttention(summary.value)));
 // R9: maintenance & inspection attention from the maintenance center (API mode only, REAL counters).
 const maintenanceCenter = demo ? null : useQuery({ queryKey: ['r9-center'], queryFn: getCenter, refetchInterval: 60_000, retry: false });
 const maintenanceAttention = computed(() => maintenanceCenter?.data.value?.attention ?? null);
 const maintenanceError = computed(() => !!maintenanceCenter?.isError.value);
+const atlas = computed(() => view.value === 'atlas');
+const kpis = computed(() =>
+  demo
+    ? homeKpis('demo', metrics.value, null, plannedDevices.value)
+    : atlas.value
+      ? atlasKpis(summary.value, maintenanceAttention.value, maintenanceError.value)
+      : summaryKpis(summary.value)
+);
 const scopeText = computed(() =>
   demo ? scopeLabel('demo', store.scope, store.scopeName) : `全部授权项目 · ${store.regionPath.length ? store.scopeName : '全国'}`
 );
@@ -124,6 +135,12 @@ function reloadMap() {
  * says so (?kpi=), because no list endpoint shares the summary predicate yet.
  */
 function onKpi(filter: string, id: string) {
+  const card = kpis.value.find((k) => k.id === id);
+  if (card?.na) return;
+  if (card?.to) {
+    void router.push(card.to);
+    return;
+  }
   if (!demo && filter === 'all') {
     const region = store.regionPath[store.regionPath.length - 1];
     const query: Record<string, string> = region ? { region: String(region) } : {};
@@ -136,7 +153,7 @@ function onKpi(filter: string, id: string) {
 function applyFilter(filter: string) {
   status.value = filter as typeof status.value;
 }
-function setView(next: '2d' | '3d') {
+function setView(next: '2d' | '3d' | 'atlas') {
   if (next === '3d' && webglUnavailable.value) return;
   view.value = next;
 }
@@ -162,10 +179,16 @@ onUnmounted(() => mq.removeEventListener('change', onMq));
 // keeps the focused target clear of it (MapSceneManager.setInspectorWidth).
 const drawerOpen = computed(() => narrow.value && (!!selected.value || !!selectedProject.value));
 watch(drawerOpen, (open) => (store.inspectorInset = open ? 320 : 0), { immediate: true });
+// Atlas: the alarm summary yields to the primary card (one detail at a time, task §4.4).
+const alarmsCollapsed = ref(false);
+watch([selected, selectedProject], ([d, p]) => {
+  if (atlas.value && narrow.value && (d || p)) alarmsCollapsed.value = true;
+});
 </script>
 <template>
   <main
     class="overview home-oc"
+    :class="{ 'atlas-mode': view === 'atlas' }"
     :data-scene-level="regionStack[regionStack.length - 1]?.level"
     :data-adcode="regionStack[regionStack.length - 1]?.adcode"
     :data-scene-state="sceneState"
@@ -204,6 +227,7 @@ watch(drawerOpen, (open) => (store.inspectorInset = open ? 320 : 0), { immediate
         </select>
       </label>
       <div class="home-view-switch" role="group" aria-label="空间视图">
+        <button type="button" :class="{ selected: view === 'atlas' }" :aria-pressed="view === 'atlas'" data-testid="view-atlas" title="R12 冰蓝数字沙盘" @click="setView('atlas')">冰蓝沙盘</button>
         <button type="button" :class="{ selected: view === '2d' }" :aria-pressed="view === '2d'" @click="setView('2d')">轻量视图</button>
         <button
           type="button"
@@ -230,7 +254,18 @@ watch(drawerOpen, (open) => (store.inspectorInset = open ? 320 : 0), { immediate
       <button type="button" class="ghost-action" @click="reloadMap">重试地图数据</button>
     </p>
     <KpiStrip :kpis="kpis" :active="status" :state="dataState" @apply="onKpi" />
-    <section class="home-grid" :class="{ narrow, 'drawer-open': drawerOpen }">
+    <section v-if="view === 'atlas'" class="home-atlas sandbox-stage" data-testid="spatial-stage">
+      <R12AtlasStage :demo="demo" :summary="summary" :state="dataState" />
+      <p v-if="noProjects" class="atlas-ui home-empty atlas-note" data-testid="home-empty">当前账号没有已授权的项目，统计为 0。</p>
+      <p v-else-if="allUnlocated" class="atlas-ui home-unlocated atlas-note" data-testid="home-unlocated" role="status">已授权项目均尚未定位（未设置行政区），地图不显示其资产；统计数字不受影响。</p>
+      <AtlasAlarmSummary :demo="demo" :summary="summary" :state="dataState" :collapsed="alarmsCollapsed" @toggle="alarmsCollapsed = !alarmsCollapsed" />
+    </section>
+    <section v-if="view === 'atlas'" class="home-below atlas-below">
+      <AttentionPanel :rows="attentionRows" :state="dataState" :active="status" :compact="false" :demo="demo" :maintenance="maintenanceAttention" :maintenance-error="maintenanceError"
+        :note="demo ? undefined : '各项为服务端独立统计，不相加；点击可过滤地图。'" @apply="applyFilter" />
+      <InspectorPanel v-if="!selected && !selectedProject" :demo="demo" :drawer="false" :summary="summary" />
+    </section>
+    <section v-else class="home-grid" :class="{ narrow, 'drawer-open': drawerOpen }">
       <div class="home-left left-context" :class="{ compact: narrow }">
         <AttentionPanel :rows="attentionRows" :state="dataState" :active="status" :compact="narrow" :demo="demo" :maintenance="maintenanceAttention" :maintenance-error="maintenanceError"
           :note="demo ? undefined : '点击「待复核且告警」在地图中显示服务端返回的复核资产；其余为独立统计，不相加。'" @apply="applyFilter" />
@@ -247,7 +282,7 @@ watch(drawerOpen, (open) => (store.inspectorInset = open ? 320 : 0), { immediate
       </div>
       <InspectorPanel :demo="demo" :drawer="narrow" :summary="summary" />
     </section>
-    <section v-if="narrow" class="home-below left-context">
+    <section v-if="narrow && view !== 'atlas'" class="home-below left-context">
       <div class="home-below-nav"><RegionNavPanel :demo="demo" :summary="summary" :state="dataState" /></div>
       <InspectorPanel v-if="!selected && !selectedProject" :demo="demo" :drawer="false" :summary="summary" />
     </section>

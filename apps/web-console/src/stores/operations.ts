@@ -4,7 +4,7 @@ import { filterProjects } from '../data';
 import { sceneProvider } from '../scene/provider';
 import type { Device, DeviceStatus, SourceFilter } from '../data/types';
 import type { HomeDataState, HomeScope, HomeView } from '../scene/home-metrics';
-import { hasLocation, scopeProjects } from '../scene/home-metrics';
+import { DEFAULT_HOME_VIEW, hasLocation, scopeProjects } from '../scene/home-metrics';
 import { countryLevel, type MapLevel } from '../three/map/DrilldownController';
 
 export type StatusFilter = DeviceStatus | 'all' | 'planned' | 'REAL_RUNNING' | 'UNLOCATED' | 'PENDING_REVIEW';
@@ -47,7 +47,7 @@ export const useOperations = defineStore('operations', () => {
   const sceneState = ref('COUNTRY_IDLE');
   const cameraPreset = ref('COUNTRY_OVERVIEW');
   const tour = ref<'stopped' | 'playing' | 'paused'>('stopped');
-  const view = ref<HomeView>('3d');
+  const view = ref<HomeView>(DEFAULT_HOME_VIEW);
   /** Non-empty when 3D failed to initialize; the page then stays in 2D. */
   const webglUnavailable = ref('');
   /** A user-visible notice for a corrected deep link (unknown region, missing asset…). */

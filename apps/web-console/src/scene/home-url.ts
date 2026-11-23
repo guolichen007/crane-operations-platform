@@ -14,6 +14,8 @@ export type HomeUrlState = {
   selectedProjectId: string | null;
   status: string;
   view: HomeView;
+  /** View that needs no `?view=` (the build default); 3D when omitted. */
+  defaultView?: HomeView;
 };
 
 /** Keys owned by the homepage; any other query key is preserved untouched. */
@@ -33,7 +35,7 @@ export type ParsedHomeQuery = {
 
 const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() !== '' ? v.trim() : null);
 
-export function parseHomeQuery(query: Record<string, unknown>): ParsedHomeQuery {
+export function parseHomeQuery(query: Record<string, unknown>, defaultView: HomeView = '3d'): ParsedHomeQuery {
   const rawRegion = str(query.region);
   const region = parseRegionParam(rawRegion ?? undefined);
   const rawStatus = str(query.status);
@@ -45,7 +47,7 @@ export function parseHomeQuery(query: Record<string, unknown>): ParsedHomeQuery 
     regionMalformed: rawRegion !== null && region === null && rawRegion !== '100000',
     status,
     statusMalformed: rawStatus !== null && status === null,
-    view: parseViewParam(query.view),
+    view: parseViewParam(query.view, defaultView),
   };
 }
 
@@ -69,7 +71,7 @@ export function homeQueryFor(state: HomeUrlState, current: Record<string, unknow
   next.asset = state.selectedId || undefined;
   next.project = state.selectedId ? undefined : state.selectedProjectId || undefined;
   next.status = state.status !== 'all' ? state.status : undefined;
-  next.view = state.view === '2d' ? '2d' : undefined;
+  next.view = state.view === (state.defaultView ?? '3d') ? undefined : state.view;
   for (const k of Object.keys(next)) if (next[k] === undefined) delete next[k];
 
   const same = (k: string) => (str(current[k]) ?? undefined) === next[k];

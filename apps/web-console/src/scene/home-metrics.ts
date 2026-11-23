@@ -112,10 +112,17 @@ export function demoAttention(m: HomeMetrics | null) {
   ];
 }
 
-export type HomeView = '2d' | '3d';
-/** `?view=` → view; anything else is the default (3D, see H1-0 design §7). */
-export function parseViewParam(value: unknown): HomeView {
-  return value === '2d' ? '2d' : '3d';
+export type HomeView = '2d' | '3d' | 'atlas';
+/**
+ * Default homepage view. R13: a build flag (VITE_HOME_DEFAULT_VIEW=atlas, set by the production web
+ * image) makes the R12 ice-blue atlas the default; without it the default stays 3D (H1-0 design §7),
+ * so 2D / 3D and their deep links keep working and the flag is the rollback switch.
+ */
+export const DEFAULT_HOME_VIEW: HomeView =
+  (import.meta.env?.VITE_HOME_DEFAULT_VIEW as string | undefined) === 'atlas' ? 'atlas' : '3d';
+/** `?view=` → view; anything else is the default view. */
+export function parseViewParam(value: unknown, fallback: HomeView = '3d'): HomeView {
+  return value === '2d' || value === '3d' || value === 'atlas' ? value : fallback;
 }
 
 export type HomeKpi = {
@@ -130,6 +137,10 @@ export type HomeKpi = {
   tag?: string;
   /** Tooltip explaining a scope exception (e.g. alarm records are not region-scoped). */
   hint?: string;
+  /** No data contract yet (R13): shown as this text, never as a number; the card is not clickable. */
+  na?: string;
+  /** Click opens this route instead of applying a filter. */
+  to?: string;
 };
 
 /**

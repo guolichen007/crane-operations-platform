@@ -9,6 +9,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { useOperations } from '../../stores/operations';
 import { sceneProvider } from '../../scene/provider';
 import { parseHomeQuery, homeQueryFor } from '../../scene/home-url';
+import { DEFAULT_HOME_VIEW } from '../../scene/home-metrics';
 import { regionPathOf, samePath } from '../../scene/region-path';
 import { loadGeoManifest, type GeoManifest } from '../../scene/geo-manifest';
 import { productionAuth, webSession } from '../../cloud/session';
@@ -29,7 +30,7 @@ export function useHomeUrlSync() {
   async function apply() {
     if (route.path !== '/overview') return;
     const seq = ++applySeq;
-    const q = parseHomeQuery(route.query);
+    const q = parseHomeQuery(route.query, DEFAULT_HOME_VIEW);
     applying = true;
     try {
       if (q.view !== store.view && !store.webglUnavailable) store.view = q.view;
@@ -108,6 +109,7 @@ export function useHomeUrlSync() {
         selectedProjectId: store.selectedProjectId,
         status: store.status,
         view: store.view,
+        defaultView: DEFAULT_HOME_VIEW,
       },
       route.query
     );

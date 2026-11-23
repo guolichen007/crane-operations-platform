@@ -5,7 +5,8 @@ COPY apps/web-console/package.json apps/web-console/package.json
 RUN npm ci
 COPY apps/web-console apps/web-console
 COPY contracts contracts
-ENV VITE_DATA_MODE=api VITE_AUTH_MODE=oidc
+# R13: 首页默认冰蓝数字沙盘（R12 原画）。回滚开关：删除 VITE_HOME_DEFAULT_VIEW 即恢复三维默认（?view=atlas 仍可用）。
+ENV VITE_DATA_MODE=api VITE_AUTH_MODE=oidc VITE_HOME_DEFAULT_VIEW=atlas
 RUN npm run build
 FROM alpine:3.23@sha256:ff7f0c727dd796aa36787bfcd9a64bf35a6ce72a73451b3359fde849b6703d63
 # Alpine maintains security backports for nginx and its small runtime dependency set.

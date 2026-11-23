@@ -23,16 +23,18 @@ const emit = defineEmits<{ apply: [filter: string, id: string] }>();
       :key="k.id"
       type="button"
       class="home-kpi"
-      :class="['tone-' + k.tone, { selected: k.filter !== 'all' && active === k.filter }]"
+      :class="['tone-' + k.tone, { selected: k.filter !== 'all' && active === k.filter, na: !!k.na }]"
       :data-kpi="k.id"
       :title="k.hint"
       :aria-pressed="k.filter !== 'all' && active === k.filter"
+      :disabled="!!k.na"
       @click="emit('apply', k.filter !== 'all' && active === k.filter ? 'all' : k.filter, k.id)"
     >
       <span class="home-kpi-label">{{ k.label }}<i v-if="k.tag" class="home-kpi-tag">{{ k.tag }}</i></span>
       <i v-if="state === 'stale'" class="home-stale-tag">已过期</i>
       <b class="home-kpi-value" :data-value="k.value ?? ''"
-        ><template v-if="state === 'unavailable'">不可用</template
+        ><template v-if="k.na">{{ k.na }}</template
+        ><template v-else-if="state === 'unavailable'">不可用</template
         ><template v-else-if="k.value === null">—</template
         ><template v-else>{{ k.value }}<small>{{ k.unit }}</small></template></b
       >

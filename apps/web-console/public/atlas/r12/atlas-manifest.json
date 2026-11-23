@@ -1,0 +1,30 @@
+{
+ "version": "r12-1",
+ "width": 1536,
+ "height": 1024,
+ "artSha256": "9b619390bd9a9aae4bc365d6f4fda427f8928ca23c84758004addf9b075eb43a",
+ "patches": [
+  {
+   "file": "patch-1.png",
+   "x": 1097,
+   "y": 384,
+   "w": 21,
+   "h": 22
+  },
+  {
+   "file": "patch-2.png",
+   "x": 634,
+   "y": 808,
+   "w": 177,
+   "h": 88
+  }
+ ],
+ "files": {
+  "china-ice-relief-reference.png": "9b619390bd9a9aae4bc365d6f4fda427f8928ca23c84758004addf9b075eb43a",
+  "patch-1.png": "1b845901e56f29a4a32569dcb90110b14dea80061f945cb46aae783ffb593c0a",
+  "patch-2.png": "c993b25d8ad5fdd362ea18b191a91fc47e828a32aff496b4136a49b87dc6e35f",
+  "provinces-artpx.json": "458730dbc0d611dc63b1ad3f2fde88876021b8954b4f165596347bc89fd8ebad",
+  "supplementary-white-lines.json": "c15aebe5bd20deb7c1733ff80716799bb0d07253895b82dab9ed6e2a5bf43fce"
+ },
+ "source": "R12-ART-ATLAS（OWNER 已批准视觉）"
+}

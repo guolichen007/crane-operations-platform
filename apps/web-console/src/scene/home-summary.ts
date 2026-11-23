@@ -97,3 +97,39 @@ export function regionPartition(s: OperationsSummary) {
   const children = s.regions.reduce((n, r) => n + r.registered, 0);
   return { children, atScopeLevel: s.metrics.assets.atScopeLevel, unlocated: s.metrics.assets.unlocated, registered: s.metrics.assets.registered };
 }
+
+export type MaintenanceKpi = { openWorkOrders: number; maintenanceDue: number; inspectionDue: number } | null;
+/**
+ * R13 atlas homepage: six cards in the reference-design order. Each card is one authoritative field or
+ * an explicit "未接入" — never a placeholder number:
+ *   在管行车   metrics.assets.registered                 (summary)
+ *   在线      metrics.real.connected                    (summary; SIM / TEST never counted)
+ *   运行异常   metrics.alarm.devices.REAL                (summary)
+ *   今日自动作业量 / 自动作业时长  metrics.operation = NOT_AVAILABLE → 「未接入」
+ *   维护待办   maintenance center attention.openWorkOrders (REAL only; GET /maintenance/center)
+ */
+export function atlasKpis(s: OperationsSummary | null, maintenance: MaintenanceKpi, maintenanceError: boolean): HomeKpi[] {
+  const m = s?.metrics;
+  const v = (n: number | undefined) => (m ? (n as number) : null);
+  const window = s ? WINDOW_LABEL[s.freshness.alarmWindow] : '';
+  const opNa = !m || m.operation.status === 'NOT_AVAILABLE';
+  return [
+    { id: 'registered', label: '在管行车', value: v(m?.assets.registered), unit: '台', detail: m ? `${m.projects} 个项目 · 待复核 ${m.real.pendingReview}` : '—', filter: 'all', tone: 'neutral', hint: '服务端统计：授权范围内未退役的登记资产。点击打开同范围的登记设备清单' },
+    { id: 'real-connected', label: '在线', value: v(m?.real.connected), unit: '台', detail: m ? `真实在线 · 模拟绑定 ${m.bound.SIMULATION} 不计入` : '—', filter: 'all', tone: 'ok', hint: '服务端统计：至少一个真实运行身份连接且观测时间在新鲜度内；模拟 / 测试不计入，不代表正在作业' },
+    { id: 'alarm-real', label: '运行异常', value: v(m?.alarm.devices.REAL), unit: '台', detail: m ? `${window}告警记录 ${m.alarm.records.total} 条` : '—', filter: 'ALARM', tone: 'critical', hint: '卡片数字：真实在线且当前告警的资产数（服务端）。点击在地图上仅看告警设备' },
+    { id: 'today-ops', label: '今日自动作业量', value: null, unit: '次', detail: '作业统计接口尚未接入', filter: 'all', tone: 'muted', na: opNa ? '未接入' : undefined, hint: '服务端 operation 指标为 NOT_AVAILABLE：没有按天的作业量契约，不显示数字' },
+    { id: 'auto-hours', label: '自动作业时长', value: null, unit: '小时', detail: '作业统计接口尚未接入', filter: 'all', tone: 'muted', na: opNa ? '未接入' : undefined, hint: '服务端 operation 指标为 NOT_AVAILABLE：没有自动作业时长契约，不显示数字' },
+    {
+      id: 'maintenance',
+      label: '维护待办',
+      value: maintenance ? maintenance.openWorkOrders : null,
+      unit: '项',
+      detail: maintenance ? `维护到期 ${maintenance.maintenanceDue} · 检验到期 ${maintenance.inspectionDue}` : maintenanceError ? '维护数据暂不可用' : '—',
+      filter: 'all',
+      tone: 'warning',
+      to: '/maintenance',
+      na: !maintenance && maintenanceError ? '不可用' : undefined,
+      hint: '维护与到期中心：未完成的真实维护工单（不含模拟）。点击进入维护与到期',
+    },
+  ];
+}
