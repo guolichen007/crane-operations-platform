@@ -386,3 +386,78 @@ func TestMigration16To17CommissioningAndDiagnosticsAreAdditive(t *testing.T) {
 		t.Fatal("00017 down must refuse")
 	}
 }
+
+func TestMigration16To19PreservesPopulatedHistoryAndNotDone(t *testing.T) {
+	db := openIsolated(t)
+	setupGoose(t)
+	ctx := context.Background()
+	if err := goose.UpToContext(ctx, db, ".", 16); err != nil {
+		t.Fatal(err)
+	}
+	// Seed populated schema-16 records: asset, runtime, point, meter (DECREASE_PENDING), V1 alarm,
+	// two maintenance rules with a historical DONE order and a historical NOT_DONE order.
+	for _, stmt := range []string{
+		`INSERT INTO tenants(id,name) VALUES('t1','t1') ON CONFLICT DO NOTHING`,
+		`INSERT INTO projects(id,tenant_id,name) VALUES('P16','t1','P16')`,
+		`INSERT INTO asset_devices(id,project_id,display_name,lifecycle,asset_code) VALUES('A16','P16','Crane 16','PLANNED','A-16')`,
+		`INSERT INTO devices(id,project_id,source_mode,asset_device_id) VALUES('SIM-16','P16','SIMULATION','A16')`,
+		`INSERT INTO alarms(message_id,device_id,observed_at,payload_json) VALUES('m16','SIM-16',now(),'{"code":"OLD_ALARM"}')`,
+		`INSERT INTO onboarding_source_rows(id,project_id,asset_id,source_filename,source_sha256,source_sheet,source_row,source_index,row_kind,group_name,item_name,raw,proposed)
+VALUES('SR16','P16','A16','s.xlsx',repeat('d',64),'S1',1,1,'OPERATION','G','M','{}','{}')`,
+		`INSERT INTO telemetry_points(id,asset_id,point_code,name,mechanism,address_kind,raw_data_type,derived_type,unit,acquisition_source,confirmation_status,quality,source_row_id)
+VALUES('TP16','A16','P16','P','G','WORD','INT','EDGE_COUNT','count','PLC','UNCONFIRMED','UNVERIFIED','SR16')`,
+		`INSERT INTO meter_definitions(id,asset_id,point_id,meter_code,metric,meter_kind,unit,scope,formula,status)
+VALUES('MD16','A16','TP16','p16.cycles','cycles','CUMULATIVE','count','ASSET','raw','PENDING_REVIEW')`,
+		`INSERT INTO meter_states(meter_id,source_mode,runtime_device_id,last_raw_value,accumulated,trust_state,pending_since,pending_first_raw,pending_last_raw)
+VALUES('MD16','SIMULATION','SIM-16',100,100,'DECREASE_PENDING',now(),80,85)`,
+		`INSERT INTO maintenance_rules(id,asset_id,rule_code,name,rule_kind,rule_type,interval_days,basis,created_by,test_only)
+VALUES('R16-A','A16','R-A','Rule A','MAINTENANCE','TIME_BASED',30,'b','u',true),
+      ('R16-B','A16','R-B','Rule B','MAINTENANCE','TIME_BASED',30,'b','u',true)`,
+		`INSERT INTO maintenance_work_orders(id,code,project_id,asset_id,source_mode,rule_id,cycle_no,wo_type,status,title,created_by,assigned_to,completed_at,completed_by,result,basis)
+VALUES('WO16-DONE','WO-16-1','P16','A16','SIMULATION','R16-A',1,'PREVENTIVE','COMPLETED','Done','u','tech',now(),'tech','DONE','completed'),
+      ('WO16-ND','WO-16-2','P16','A16','SIMULATION','R16-B',1,'PREVENTIVE','COMPLETED','NotDone','u','tech',now(),'tech','NOT_DONE','parts missing')`,
+	} {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("seed16 %s: %v", stmt, err)
+		}
+	}
+
+	if err := goose.UpToContext(ctx, db, ".", 19); err != nil {
+		t.Fatalf("16 -> 19 on populated data: %v", err)
+	}
+
+	// 1. Old V1 alarm preserved; old UNCONFIRMED point & DECREASE_PENDING meter trust NOT auto-upgraded!
+	var alarmCnt int
+	var trustSt, confSt string
+	if err := db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM alarms WHERE message_id='m16'), (SELECT trust_state FROM meter_states WHERE meter_id='MD16'), (SELECT confirmation_status FROM telemetry_points WHERE id='TP16')`).Scan(&alarmCnt, &trustSt, &confSt); err != nil {
+		t.Fatal(err)
+	}
+	if alarmCnt != 1 || trustSt != "DECREASE_PENDING" || confSt != "UNCONFIRMED" {
+		t.Fatalf("post-19 preservation failed: alarm=%d trust=%s conf=%s", alarmCnt, trustSt, confSt)
+	}
+
+	// 2. Old DONE order satisfies obligation; old NOT_DONE order stays satisfies_obligation=false and allows rework!
+	var doneSat, ndSat bool
+	var doneObl, ndObl int
+	_ = db.QueryRowContext(ctx, `SELECT satisfies_obligation FROM maintenance_work_orders WHERE id='WO16-DONE'`).Scan(&doneSat)
+	_ = db.QueryRowContext(ctx, `SELECT satisfies_obligation FROM maintenance_work_orders WHERE id='WO16-ND'`).Scan(&ndSat)
+	_ = db.QueryRowContext(ctx, `SELECT count(*) FROM maintenance_obligations WHERE rule_id='R16-A' AND status='SATISFIED'`).Scan(&doneObl)
+	_ = db.QueryRowContext(ctx, `SELECT count(*) FROM maintenance_obligations WHERE rule_id='R16-B' AND status='SATISFIED'`).Scan(&ndObl)
+	if !doneSat || ndSat || doneObl != 1 || ndObl != 0 {
+		t.Fatalf("obligation migration mismatch: doneSat=%v ndSat=%v doneObl=%d ndObl=%d", doneSat, ndSat, doneObl, ndObl)
+	}
+
+	// 3. Rework work order on R16-B cycle 1 is now allowed by the new partial unique index!
+	if _, err := db.ExecContext(ctx, `INSERT INTO maintenance_work_orders(id,code,project_id,asset_id,source_mode,rule_id,cycle_no,wo_type,status,title,created_by)
+VALUES('WO16-REWORK','WO-16-3','P16','A16','SIMULATION','R16-B',1,'PREVENTIVE','OPEN','Rework','u')`); err != nil {
+		t.Fatalf("rework after migrated NOT_DONE blocked: %v", err)
+	}
+
+	// 4. Forward-only Down from 19 refused cleanly.
+	if err := goose.DownContext(ctx, db, "."); err == nil {
+		t.Fatal("00019 down must refuse")
+	}
+	if v := currentVersion(t, db); v != 19 {
+		t.Fatalf("version after refused down = %d, want 19", v)
+	}
+}

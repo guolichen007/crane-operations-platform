@@ -9,7 +9,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
 import {
   listPoints, listIssues, listPending, listMeters, listReadings, listRules, listAlerts, listWorkOrders, listHistory,
   createWorkOrder, transitionWorkOrder, resolveIssue,
-  sourceModeBadge, statusView, ruleStatusText, daysLeftText, formatNumber, groupByMechanism,
+  sourceModeBadge, statusView, ruleStatusText, daysLeftText, formatNumber, formatExactNumber, groupByMechanism,
   ADDRESS_KIND_TEXT, CONFIRM_TEXT,
   type WorkOrder, type MeterView, type Transition, type PointView, type RuleView, type AlertView,
 } from '../cloud/maintenance';
@@ -272,7 +272,7 @@ const historyText = (category: string, summary: string) => {
                 <tr v-for="m in g.rows" :key="m.id + (m.sourceMode ?? '')" :data-meter="m.meterCode" :data-mode="m.sourceMode ?? 'NONE'" class="data-row" tabindex="0" @click="selectedMeter = m" @keyup.enter="selectedMeter = m">
                   <td data-label="器件 / 指标"><b>{{ meterName(m) }}</b> · {{ zh(METRIC_ZH, m.metric, '其他指标') }}<div class="cell-sub">点位 {{ m.pointCode }}</div></td>
                   <td data-label="来源"><span class="r9-tag" :class="sourceModeBadge(m.sourceMode).tone" :data-mode-badge="m.sourceMode ?? ''">{{ sourceModeBadge(m.sourceMode).text }}</span></td>
-                  <td data-label="累计 / 当日">{{ m.kind === 'DAILY' ? formatNumber(m.today, m.unit) : formatNumber(m.accumulated, m.unit) }}<div v-if="m.status !== 'ACTIVE'" class="cell-sub warn">{{ zh(METER_STATUS_ZH, m.status) }}</div></td>
+                  <td data-label="累计 / 当日">{{ m.kind === 'DAILY' ? formatNumber(m.today, m.unit) : formatExactNumber(m.accumulatedText, m.accumulated, m.unit) }}<div v-if="m.status !== 'ACTIVE'" class="cell-sub warn">{{ zh(METER_STATUS_ZH, m.status) }}</div></td>
                   <td data-label="器件使用量">{{ m.equipmentUsage === null ? (m.kind === 'CUMULATIVE' && m.sourceMode ? '数据不足（无基准或初始使用量未知）' : '—') : formatNumber(m.equipmentUsage, m.unit) }}
                     <div v-if="m.trustState === 'DECREASE_PENDING'" class="cell-sub warn" data-testid="r9-meter-pending">计数低于可信累计（原始值 {{ formatNumber(m.pendingRawValue ?? null) }}），未计入，待恢复或管理员确认复位</div></td>
                   <td data-label="最近采样">{{ formatCloudTime(m.lastSampledAt) }}<div class="cell-sub">{{ m.lastQuality ? '质量' + zh(QUALITY_ZH, m.lastQuality) : '尚无读数' }}{{ m.trustState ? ' · ' + zh(TRUST_ZH, m.trustState) : '' }}</div></td>

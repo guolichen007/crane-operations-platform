@@ -21,6 +21,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	contractv2 "github.com/guolichen007/crane-operations-platform/contracts/go/v2"
@@ -64,7 +65,61 @@ var (
 	capabilityPattern   = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,160}$`)
 	sha256Pattern       = regexp.MustCompile(`^([a-f0-9]{64})?$`)
 	forbiddenProdDBName = map[string]bool{"u-dao-crane-ops": true, "crane_prod": true, "crane_production": true}
+
+	// External revocation list (independent of PostgreSQL snapshot state, e.g. from PKI CRL / deployment manifest).
+	// Prevents a pre-revoke DB backup restore from resurrecting a revoked REAL runtime identity.
+	extRevokedMu  sync.RWMutex
+	extRevokedIDs = map[string]string{}
 )
+
+// SetExternalRevokedRuntimes sets the out-of-band revoked runtime IDs (runtimeID -> reason)
+// independent of the PostgreSQL snapshot. Passing nil/empty clears the in-process list.
+func SetExternalRevokedRuntimes(revoked map[string]string) {
+	extRevokedMu.Lock()
+	defer extRevokedMu.Unlock()
+	extRevokedIDs = make(map[string]string, len(revoked))
+	for k, v := range revoked {
+		extRevokedIDs[k] = v
+	}
+}
+
+// IsExternallyRevoked checks whether a runtime is revoked outside the database snapshot.
+func IsExternallyRevoked(runtimeID string) (string, bool) {
+	extRevokedMu.RLock()
+	defer extRevokedMu.RUnlock()
+	reason, ok := extRevokedIDs[runtimeID]
+	return reason, ok
+}
+
+// FreezeAllRealAfterRestore enforces default-closed recovery after a database restore:
+// pauses all APPROVED/DIAGNOSTIC REAL runtimes and all ACTIVE capabilities so no old credential,
+// instance, or permission can automatically resume formal ingestion until manually re-verified.
+func FreezeAllRealAfterRestore(ctx context.Context, db *sql.DB, actor, reason, requestID string, now time.Time) (int64, error) {
+	if strings.TrimSpace(actor) == "" {
+		return 0, ErrActorRequired
+	}
+	if strings.TrimSpace(reason) == "" {
+		return 0, fmt.Errorf("%w: freeze reason required", ErrRequest)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `UPDATE runtime_commissioning SET state='PAUSED', pause_reason=$1, row_version=row_version+1, updated_at=$2 WHERE state IN ('APPROVED','DIAGNOSTIC')`,
+		"POST_RESTORE_FREEZE: "+strings.TrimSpace(reason), now.UTC())
+	if err != nil {
+		return 0, err
+	}
+	frozen, _ := res.RowsAffected()
+	if _, err := tx.ExecContext(ctx, `UPDATE runtime_capability_activation SET state='PAUSED', row_version=row_version+1, updated_at=$1 WHERE state='ACTIVE'`, now.UTC()); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return frozen, nil
+}
 
 type Entry struct {
 	RuntimeDeviceId   string `json:"runtimeDeviceId" yaml:"runtimeDeviceId"`
@@ -696,6 +751,9 @@ func AuthorizeIngest(ctx context.Context, q interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }, env contractv2.Envelope) (AuthContext, error) {
+	if reason, revoked := IsExternallyRevoked(env.DeviceId); revoked {
+		return AuthContext{}, fmt.Errorf("%w: externally revoked (%s)", ErrUnauthorized, reason)
+	}
 	var auth AuthContext
 	var devProject, devSource, projectTenant string
 	var devAsset sql.NullString

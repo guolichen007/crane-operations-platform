@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { sourceModeBadge, statusView, daysLeftText, formatNumber, groupByMechanism, filterCenter, type CenterRow } from '../src/cloud/maintenance';
+import { sourceModeBadge, statusView, daysLeftText, formatNumber, formatExactNumber, groupByMechanism, filterCenter, type CenterRow } from '../src/cloud/maintenance';
 
 describe('R9 maintenance presentation', () => {
   it('marks simulated and test data loudly; real data is plain', () => {
@@ -17,10 +17,13 @@ describe('R9 maintenance presentation', () => {
     expect(daysLeftText(-3)).toBe('逾期 3 天');
     expect(daysLeftText(30)).toBe('剩余 30 天');
   });
-  it('formats counts and units', () => {
+  it('formats counts and units without truncating >2^53 exact integers', () => {
     expect(formatNumber(1000000, 'count')).toBe('1,000,000 次');
     expect(formatNumber(103.016667, 'h')).toBe('103.017 小时'); // R9-UX: Chinese business units
     expect(formatNumber(null)).toBe('—');
+    // G04: 2^53 + 1 = 9007199254740993 must never be silently truncated to ...992 in JS
+    expect(formatExactNumber('9007199254740993', 9007199254740992, 'count')).toBe('9,007,199,254,740,993 次');
+    expect(formatExactNumber('125.500000', 125.5, 't')).toBe('125.5 吨');
   });
   it('groups points by mechanism in source order', () => {
     const g = groupByMechanism([{ mechanism: '大车机构', id: 1 }, { mechanism: '小车机构', id: 2 }, { mechanism: '大车机构', id: 3 }]);

@@ -192,7 +192,11 @@ const valueText = (attribute: string, v: unknown) => pendingValueZh(attribute, v
       </section>
 
       <section class="r9-card" data-testid="rf01-diagnostics-panel">
-        <h3>REAL 准入与隔离诊断观测 <small>独立诊断域（不计入正式首页 KPI、累计计量与维护账本）</small></h3>
+        <h3>
+          REAL 准入与隔离诊断观测
+          <small>独立诊断域（不计入正式首页 KPI、累计计量与维护账本；V2 实时 WATCH/LIVE 流暂未开放）</small>
+          <button class="ghost-action" data-testid="rf01-diag-refresh" @click="diagnostics.refetch()">刷新诊断</button>
+        </h3>
         <template v-if="diagnostics.data.value?.commissioning">
           <div class="r9-kpis" data-testid="rf01-diag-dimensions">
             <span>准入状态 <b>{{ COMM_STATE_TEXT[diagnostics.data.value.commissioning.state] ?? diagnostics.data.value.commissioning.state }}</b></span>

@@ -422,6 +422,7 @@ VALUES($1,$2,$3,'hoist.cycles','cycles','CUMULATIVE','count','ASSET','raw','ACTI
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { _ = st.Close() })
 		stores[idx] = st
 		cfg := realagent.Config{
 			ConfigSchemaVersion: 1, Status: "READY", SyntheticFixture: true,
@@ -451,8 +452,38 @@ VALUES($1,$2,$3,'hoist.cycles','cycles','CUMULATIVE','count','ASSET','raw','ACTI
 		}()
 	}
 
-	// Wait until all 4 healthy cranes (#1, #2, #4, #5) have diagnostic snapshots, meter receipts, alarm instances, and drained outboxes!
-	healthy := []int{1, 2, 4, 5}
+	// G01: Inject continuous invalid/malformed MQTT payloads from EDGE-SYN-004 (testing shared callback isolation)
+	// while EDGE-SYN-003 has HTTP 500 and cranes #1, #2, #5 continue healthy ingestion.
+	go func() {
+		tls4, err := platform.TLS(certsDir, "EDGE-SYN-004")
+		if err != nil {
+			return
+		}
+		u, _ := url.Parse(brokerURL)
+		cm4, err := autopaho.NewConnection(agentsCtx, autopaho.ClientConfig{
+			ServerUrls: []*url.URL{u}, TlsCfg: tls4, KeepAlive: 10,
+			ClientConfig: paho.ClientConfig{ClientID: "EDGE-SYN-004"},
+		})
+		if err != nil {
+			return
+		}
+		defer cm4.Disconnect(context.Background())
+		if cm4.AwaitConnection(agentsCtx) != nil {
+			return
+		}
+		badTopic, _ := contractv2.Topic("tenant-syn", "P-SYN", "EDGE-SYN-004", "shadow/reported")
+		for j := 0; j < 10; j++ {
+			_, _ = cm4.Publish(agentsCtx, &paho.Publish{Topic: badTopic, QoS: 1, Payload: []byte(`{"malformed":true,"malformed":false}`)})
+			select {
+			case <-agentsCtx.Done():
+				return
+			case <-time.After(150 * time.Millisecond):
+			}
+		}
+	}()
+
+	// Wait until healthy cranes (#1, #2, #5) have diagnostic snapshots, meter receipts, alarm instances, and drained outboxes!
+	healthy := []int{1, 2, 5}
 	deadline := time.Now().Add(18 * time.Second)
 	for time.Now().Before(deadline) {
 		allOK := true
@@ -600,6 +631,232 @@ func TestT13IsolatedBackupRestoreRevokedCannotResurrect(t *testing.T) {
 		t.Fatal("REVOKED identity resurrected after DB restore!")
 	}
 	t.Log("PASS T13: isolated pg_dump/restore preserved REVOKED state; old identity cannot resurrect")
+}
+
+// G02: Real PostgreSQL outage/recovery — DB unavailability MUST withhold STORED (returning RETRY),
+// and replay after recovery preserves exact idempotency, repackaging dedup, and digest conflict checks.
+func TestG02DBOutageRecoveryAndAckTruthfulness(t *testing.T) {
+	_, _, _, dbURL := requireEnv(t)
+	db, dbName := openFreshDB(t, dbURL)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	for _, stmt := range []string{
+		`INSERT INTO tenants(id,name) VALUES('tenant-syn','Syn') ON CONFLICT DO NOTHING`,
+		`INSERT INTO projects(id,tenant_id,name) VALUES('P-G02','tenant-syn','G02 Proj')`,
+		`INSERT INTO asset_devices(id,project_id,display_name,lifecycle,asset_code) VALUES('ASSET-G02-1','P-G02','G02 Crane','PLANNED','G02-1')`,
+		`INSERT INTO onboarding_source_rows(id,project_id,asset_id,source_filename,source_sha256,source_sheet,source_row,source_index,row_kind,group_name,item_name,raw,proposed)
+VALUES('SR-G02','P-G02','ASSET-G02-1','syn.xlsx',repeat('e',64),'S1',1,1,'OPERATION','Hoist','Cycles','{}','{}')`,
+		`INSERT INTO telemetry_points(id,asset_id,point_code,name,mechanism,address_kind,raw_data_type,derived_type,unit,acquisition_source,confirmation_status,quality,source_row_id,reviewed_by,reviewed_at)
+VALUES('TP-G02','ASSET-G02-1','P-HOIST','Hoist','Hoist','WORD','INT','EDGE_COUNT','count','PLC','CONFIRMED','VERIFIED','SR-G02','owner',now())`,
+		`INSERT INTO meter_definitions(id,asset_id,point_id,meter_code,metric,meter_kind,unit,scope,formula,status)
+VALUES('MD-G02','ASSET-G02-1','TP-G02','hoist.cycles','cycles','CUMULATIVE','count','ASSET','raw','ACTIVE')`,
+	} {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req := commissioning.Request{
+		TenantId: "tenant-syn",
+		Entries: []commissioning.Entry{{
+			RuntimeDeviceId: "EDGE-G02-001", ProjectId: "P-G02", AssetDeviceId: "ASSET-G02-1",
+			RuntimeInstanceId: "inst-g02", SourceNamespace: "http.v1_2.syn", ProtocolVersion: 2, SyntheticFixture: true,
+		}},
+	}
+	plan, _ := commissioning.PlanRegistration(ctx, db, req)
+	_, _ = commissioning.Apply(ctx, db, req, plan.Digest, "owner", "r1")
+	v, _ := commissioning.TransitionState(ctx, db, "EDGE-G02-001", 1, commissioning.TransitionInput{ToState: commissioning.StatePrepared}, "owner", "r2", now)
+	v, _ = commissioning.TransitionState(ctx, db, "EDGE-G02-001", v.RowVersion, commissioning.TransitionInput{ToState: commissioning.StateApproved, EvidenceRef: "chk-g02"}, "owner", "r3", now)
+	_, _ = commissioning.TransitionState(ctx, db, "EDGE-G02-001", v.RowVersion, commissioning.TransitionInput{ToState: commissioning.StateDiagnostic}, "owner", "r4", now)
+	_, _ = commissioning.SetCapability(ctx, db, "EDGE-G02-001", 0, commissioning.CapabilityInput{CapabilityKey: commissioning.CapC3Meter("hoist.cycles"), State: commissioning.CapStateActive, EvidenceRef: "ev-g02"}, "owner", "r5", now)
+
+	val1 := "1000"
+	seq1 := "1"
+	ep := "ce-g02"
+	env1, _ := contractv2.WithPayload(contractv2.Envelope{
+		SchemaVersion: 2, MessageId: "g02-msg-1", TenantId: "tenant-syn", ProjectId: "P-G02", DeviceId: "EDGE-G02-001",
+		RuntimeInstanceId: "inst-g02", BindingRevision: 1, ConfigRevision: 1, BootId: "b1", BootSeq: 1, Sequence: 1, SentAt: now, Kind: "METER",
+	}, contractv2.MeterBatchPayload{
+		SourceNamespace: "http.v1_2.syn", SourceEpoch: "ep-1",
+		Samples: []contractv2.MeterSampleV2{{
+			MeterCode: "hoist.cycles", PointCode: "P-HOIST", Metric: "cycles", FactId: "g02-f1", SourceSeq: &seq1, CounterEpoch: &ep,
+			ObservedAt: &now, TimeBasis: "SOURCE_TIME", Unit: "count", Quality: "GOOD", Value: &val1,
+		}},
+	})
+	raw1, _ := json.Marshal(env1)
+
+	// Simulate transient DB outage by using a closed pool -> MUST return RETRY (NEVER STORED!)
+	u, _ := url.Parse(dbURL)
+	u.Path = "/" + dbName
+	brokenDB, err := sql.Open("pgx", u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = brokenDB.Close()
+	rFail, err := metering.IngestV2Meter(ctx, brokenDB, env1, raw1, now)
+	if err == nil || rFail.Ack.Result != "RETRY" {
+		t.Fatalf("DB outage must withhold STORED and return RETRY, got res=%+v err=%v", rFail, err)
+	}
+
+	// After DB recovers: exact same raw bytes commit cleanly -> STORED (Duplicate=false)
+	rOK, err := metering.IngestV2Meter(ctx, db, env1, raw1, now)
+	if err != nil || rOK.Ack.Result != "STORED" || rOK.Ack.Duplicate {
+		t.Fatalf("post-recovery ingest failed: %+v err=%v", rOK, err)
+	}
+	// Replay (simulating lost DATA_ACK / unknown commit) -> STORED (Duplicate=true)
+	rDup, err := metering.IngestV2Meter(ctx, db, env1, raw1, now.Add(time.Second))
+	if err != nil || rDup.Ack.Result != "STORED" || !rDup.Ack.Duplicate {
+		t.Fatalf("replay reread failed: %+v err=%v", rDup, err)
+	}
+	t.Log("PASS G02: DB outage withheld STORED (RETRY), post-recovery commit & lost-ACK replay verified")
+}
+
+// G03: Three restore timings — (1) backup AFTER revoke, (2) backup BEFORE revoke protected by
+// external revocation + default-closed post-restore freeze, and (3) backup between ACK #1 and #2 replay.
+func TestG03ThreeRestoreTimingsPreRevokeAndReplay(t *testing.T) {
+	_, _, _, dbURL := requireEnv(t)
+	pgContainer := os.Getenv("RF01_PG_CONTAINER")
+	if pgContainer == "" {
+		t.Skip("RF01_PG_CONTAINER not set")
+	}
+	db1, dbName1 := openFreshDB(t, dbURL)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	for _, stmt := range []string{
+		`INSERT INTO tenants(id,name) VALUES('tenant-syn','Syn') ON CONFLICT DO NOTHING`,
+		`INSERT INTO projects(id,tenant_id,name) VALUES('P-G03','tenant-syn','G03 Proj')`,
+		`INSERT INTO asset_devices(id,project_id,display_name,lifecycle,asset_code) VALUES('ASSET-G03-1','P-G03','Crane G03','PLANNED','G03-1')`,
+		`INSERT INTO onboarding_source_rows(id,project_id,asset_id,source_filename,source_sha256,source_sheet,source_row,source_index,row_kind,group_name,item_name,raw,proposed)
+VALUES('SR-G03','P-G03','ASSET-G03-1','syn.xlsx',repeat('f',64),'S1',1,1,'OPERATION','Hoist','Cycles','{}','{}')`,
+		`INSERT INTO telemetry_points(id,asset_id,point_code,name,mechanism,address_kind,raw_data_type,derived_type,unit,acquisition_source,confirmation_status,quality,source_row_id,reviewed_by,reviewed_at)
+VALUES('TP-G03','ASSET-G03-1','P-HOIST','Hoist','Hoist','WORD','INT','EDGE_COUNT','count','PLC','CONFIRMED','VERIFIED','SR-G03','owner',now())`,
+		`INSERT INTO meter_definitions(id,asset_id,point_id,meter_code,metric,meter_kind,unit,scope,formula,status)
+VALUES('MD-G03','ASSET-G03-1','TP-G03','hoist.cycles','cycles','CUMULATIVE','count','ASSET','raw','ACTIVE')`,
+	} {
+		if _, err := db1.ExecContext(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req := commissioning.Request{
+		TenantId: "tenant-syn",
+		Entries: []commissioning.Entry{{
+			RuntimeDeviceId: "EDGE-G03-001", ProjectId: "P-G03", AssetDeviceId: "ASSET-G03-1",
+			RuntimeInstanceId: "inst-g03", SourceNamespace: "http.v1_2.syn", ProtocolVersion: 2, SyntheticFixture: true,
+		}},
+	}
+	plan, _ := commissioning.PlanRegistration(ctx, db1, req)
+	_, _ = commissioning.Apply(ctx, db1, req, plan.Digest, "owner", "r1")
+	v, _ := commissioning.TransitionState(ctx, db1, "EDGE-G03-001", 1, commissioning.TransitionInput{ToState: commissioning.StatePrepared}, "owner", "r2", now)
+	v, _ = commissioning.TransitionState(ctx, db1, "EDGE-G03-001", v.RowVersion, commissioning.TransitionInput{ToState: commissioning.StateApproved, EvidenceRef: "chk-g03"}, "owner", "r3", now)
+	v, _ = commissioning.TransitionState(ctx, db1, "EDGE-G03-001", v.RowVersion, commissioning.TransitionInput{ToState: commissioning.StateDiagnostic}, "owner", "r4", now)
+	_, _ = commissioning.SetCapability(ctx, db1, "EDGE-G03-001", 0, commissioning.CapabilityInput{CapabilityKey: commissioning.CapC3Meter("hoist.cycles"), State: commissioning.CapStateActive, EvidenceRef: "ev-g03"}, "owner", "r5", now)
+
+	makeM := func(msgID, factID, seq, val string, envSeq int64) (contractv2.Envelope, []byte) {
+		ep := "ce-g03"
+		e, _ := contractv2.WithPayload(contractv2.Envelope{
+			SchemaVersion: 2, MessageId: msgID, TenantId: "tenant-syn", ProjectId: "P-G03", DeviceId: "EDGE-G03-001",
+			RuntimeInstanceId: "inst-g03", BindingRevision: 1, ConfigRevision: 1, BootId: "b1", BootSeq: 1, Sequence: envSeq, SentAt: now, Kind: "METER",
+		}, contractv2.MeterBatchPayload{
+			SourceNamespace: "http.v1_2.syn", SourceEpoch: "ep-1",
+			Samples: []contractv2.MeterSampleV2{{
+				MeterCode: "hoist.cycles", PointCode: "P-HOIST", Metric: "cycles", FactId: factID, SourceSeq: &seq, CounterEpoch: &ep,
+				ObservedAt: &now, TimeBasis: "SOURCE_TIME", Unit: "count", Quality: "GOOD", Value: &val,
+			}},
+		})
+		b, _ := json.Marshal(e)
+		return e, b
+	}
+	e1, b1 := makeM("g03-m1", "g03-f1", "1", "1000", 1)
+	e2, b2 := makeM("g03-m2", "g03-f2", "2", "1050", 2)
+	if r, err := metering.IngestV2Meter(ctx, db1, e1, b1, now); err != nil || r.Ack.Result != "STORED" {
+		t.Fatalf("batch 1 failed: %+v err=%v", r, err)
+	}
+
+	// TAKE PRE-REVOKE & PRE-BATCH-2 BACKUP (while EDGE-G03-001 is still DIAGNOSTIC and only batch 1 is committed!)
+	root, err := sql.Open("pgx", dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	dbNamePreRevoke := "crane_g03_prerev_" + platform.ID()
+	if _, err := root.Exec(`CREATE DATABASE "` + dbNamePreRevoke + `"`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = root.Exec(`DROP DATABASE "` + dbNamePreRevoke + `" WITH (FORCE)`) })
+	cmd := exec.Command("docker", "exec", pgContainer, "sh", "-c", fmt.Sprintf(`pg_dump -U crane_iso "%s" | psql -U crane_iso -d "%s" -v ON_ERROR_STOP=1 >/dev/null`, dbName1, dbNamePreRevoke))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("pre-revoke pg_dump/restore failed: %v\n%s", err, string(out))
+	}
+
+	// Now batch 2 commits AND EDGE-G03-001 is REVOKED in db1 AFTER the backup!
+	if r, err := metering.IngestV2Meter(ctx, db1, e2, b2, now.Add(time.Second)); err != nil || r.Ack.Result != "STORED" {
+		t.Fatalf("batch 2 on primary failed: %+v err=%v", r, err)
+	}
+	if _, err := commissioning.TransitionState(ctx, db1, "EDGE-G03-001", v.RowVersion, commissioning.TransitionInput{
+		ToState: commissioning.StateRevoked, Reason: "revoked after backup",
+	}, "owner", "r-rev", now.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Connect to restored pre-revoke DB snapshot
+	u, _ := url.Parse(dbURL)
+	u.Path = "/" + dbNamePreRevoke
+	dbRestored, err := sql.Open("pgx", u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbRestored.Close()
+
+	// Timing B1: Demonstrate why DB-only REVOKED is insufficient — restored snapshot still says DIAGNOSTIC,
+	// so External Revocation List (independent of DB snapshot) MUST block EDGE-G03-001!
+	commissioning.SetExternalRevokedRuntimes(map[string]string{"EDGE-G03-001": "revoked in external CRL/manifest"})
+	t.Cleanup(func() { commissioning.SetExternalRevokedRuntimes(nil) })
+	if _, err := commissioning.AuthorizeIngest(ctx, dbRestored, e2); err == nil {
+		t.Fatal("external revocation failed to block pre-revoke restored identity!")
+	}
+
+	// Timing B2: Even without external list, Post-Restore Default-Closed Freeze pauses ALL REAL runtimes & capabilities!
+	commissioning.SetExternalRevokedRuntimes(nil)
+	frozen, err := commissioning.FreezeAllRealAfterRestore(ctx, dbRestored, "owner", "pre-revoke snapshot restore audit", "r-frz", now.Add(3*time.Second))
+	if err != nil || frozen != 1 {
+		t.Fatalf("FreezeAllRealAfterRestore: frozen=%d err=%v", frozen, err)
+	}
+	if _, err := commissioning.AuthorizeIngest(ctx, dbRestored, e2); err == nil {
+		t.Fatal("default-closed post-restore freeze did not block restored identity!")
+	}
+
+	// Timing C: After operator explicitly audits & re-approves a valid identity/capability on restored DB,
+	// replaying batch #1 (already in backup) deduplicates cleanly (Duplicate=true) and batch #2 (post-backup)
+	// re-applies cleanly (Duplicate=false), converging to exact accumulated=50!
+	vr, _ := commissioning.GetByRuntime(ctx, dbRestored, "EDGE-G03-001")
+	if _, err := commissioning.TransitionState(ctx, dbRestored, "EDGE-G03-001", vr.RowVersion, commissioning.TransitionInput{
+		ToState: commissioning.StateDiagnostic, EvidenceRef: "post-restore-audit-ok",
+	}, "owner", "r-unfrz", now.Add(4*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var capRowVer int64
+	_ = dbRestored.QueryRowContext(ctx, `SELECT row_version FROM runtime_capability_activation WHERE runtime_id='EDGE-G03-001' AND capability_key=$1`, commissioning.CapC3Meter("hoist.cycles")).Scan(&capRowVer)
+	if _, err := commissioning.SetCapability(ctx, dbRestored, "EDGE-G03-001", capRowVer, commissioning.CapabilityInput{
+		CapabilityKey: commissioning.CapC3Meter("hoist.cycles"), State: commissioning.CapStateActive, EvidenceRef: "post-restore-cap-ok",
+	}, "owner", "r-cap-ok", now.Add(4*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	r1Replay, err := metering.IngestV2Meter(ctx, dbRestored, e1, b1, now.Add(5*time.Second))
+	if err != nil || r1Replay.Ack.Result != "STORED" || !r1Replay.Ack.Duplicate {
+		t.Fatalf("replay of pre-backup batch 1 must be Duplicate=true, got %+v err=%v", r1Replay, err)
+	}
+	r2Replay, err := metering.IngestV2Meter(ctx, dbRestored, e2, b2, now.Add(6*time.Second))
+	if err != nil || r2Replay.Ack.Result != "STORED" || r2Replay.Ack.Duplicate {
+		t.Fatalf("replay of post-backup batch 2 must apply once (Duplicate=false), got %+v err=%v", r2Replay, err)
+	}
+	var accText string
+	_ = dbRestored.QueryRowContext(ctx, `SELECT accumulated_text FROM meter_states WHERE meter_id='MD-G03' AND source_mode='REAL'`).Scan(&accText)
+	if accText != "50" {
+		t.Fatalf("reconciled accumulated after restore+replay = %q, want 50", accText)
+	}
+	t.Log("PASS G03: pre-revoke restore blocked by external revocation & default-closed freeze; ACK boundary replay reconciled to exact 50")
 }
 
 func strp(s string) *string { return &s }

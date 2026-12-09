@@ -20,7 +20,7 @@ export type IssueView = { id: string; issueCode: string; pointCode: string | nul
 export type PendingView = { id?: string; subject: string; attribute: string; candidate: unknown; basis: string; status: string; version?: number; confirmedValue?: unknown; decidedBy?: string | null; decidedAt?: string | null; decisionBasis?: string | null };
 export type MeterView = {
   id: string; meterCode: string; pointCode: string; metric: string; kind: 'CUMULATIVE' | 'DAILY' | 'STATE'; unit: string; scope: string; equipmentSlot: string | null;
-  formula: string; status: string; sourceMode: SourceMode | null; runtimeDeviceId: string | null; lastRawValue: number | null; accumulated: number | null;
+  formula: string; status: string; sourceMode: SourceMode | null; runtimeDeviceId: string | null; lastRawValue: number | null; lastRawText?: string | null; accumulated: number | null; accumulatedText?: string | null;
   equipmentUsage: number | null; lastSampledAt: string | null; lastQuality: string | null; readings: number; today: number | null;
   trustState?: 'OK' | 'DECREASE_PENDING' | null; pendingRawValue?: number | null; pendingSince?: string | null; baselineKnown?: boolean;
 };
@@ -212,6 +212,19 @@ export function formatNumber(v: number | null | undefined, unit = ''): string {
   const n = Math.abs(v) >= 1000 ? v.toLocaleString('zh-CN', { maximumFractionDigits: 0 }) : v.toLocaleString('zh-CN', { maximumFractionDigits: 3 });
   const u = unitZh(unit);
   return u ? `${n} ${u}` : n;
+}
+
+/** Formats an exact decimal string (preserving >2^53 integers like 9007199254740993 without JS float truncation). */
+export function formatExactNumber(exact: string | null | undefined, fallback: number | null | undefined, unit = ''): string {
+  if (exact && /^\d+(\.\d+)?$/.test(exact)) {
+    const [intPart, fracRaw] = exact.split('.');
+    const grouped = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+    const frac = fracRaw ? fracRaw.replace(/0+$/, '') : '';
+    const numStr = frac ? `${grouped}.${frac}` : grouped;
+    const u = unitZh(unit);
+    return u ? `${numStr} ${u}` : numStr;
+  }
+  return formatNumber(fallback, unit);
 }
 
 /** Days-left phrase; null means the due date cannot be computed (数据不足). */

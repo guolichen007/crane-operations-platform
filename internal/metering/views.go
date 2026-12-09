@@ -140,36 +140,38 @@ FROM asset_pending_attributes WHERE asset_id=$1 ORDER BY subject='asset' DESC, s
 }
 
 type MeterView struct {
-	ID            string     `json:"id"`
-	Code          string     `json:"meterCode"`
-	PointCode     string     `json:"pointCode"`
-	Metric        string     `json:"metric"`
-	Kind          string     `json:"kind"`
-	Unit          string     `json:"unit"`
-	Scope         string     `json:"scope"`
-	Slot          *string    `json:"equipmentSlot"`
-	Formula       string     `json:"formula"`
-	Status        string     `json:"status"`
-	SourceMode    *string    `json:"sourceMode"`
-	Runtime       *string    `json:"runtimeDeviceId"`
-	LastRaw       *float64   `json:"lastRawValue"`
-	Accumulated   *float64   `json:"accumulated"`
-	Usage         *float64   `json:"equipmentUsage"` // accumulated - baseline (+ initial); nil = 数据不足
-	LastSampledAt *time.Time `json:"lastSampledAt"`
-	LastQuality   *string    `json:"lastQuality"`
-	Readings      int64      `json:"readings"`
-	Today         *float64   `json:"today"`
-	TrustState    *string    `json:"trustState"`      // OK | DECREASE_PENDING (nil = no data)
-	PendingRaw    *float64   `json:"pendingRawValue"` // latest raw value below the trusted mark
-	PendingSince  *time.Time `json:"pendingSince"`
-	BaselineKnown bool       `json:"baselineKnown"` // initial usage of the current instance recorded (not NULL)
+	ID              string     `json:"id"`
+	Code            string     `json:"meterCode"`
+	PointCode       string     `json:"pointCode"`
+	Metric          string     `json:"metric"`
+	Kind            string     `json:"kind"`
+	Unit            string     `json:"unit"`
+	Scope           string     `json:"scope"`
+	Slot            *string    `json:"equipmentSlot"`
+	Formula         string     `json:"formula"`
+	Status          string     `json:"status"`
+	SourceMode      *string    `json:"sourceMode"`
+	Runtime         *string    `json:"runtimeDeviceId"`
+	LastRaw         *float64   `json:"lastRawValue"`
+	LastRawText     *string    `json:"lastRawText,omitempty"`
+	Accumulated     *float64   `json:"accumulated"`
+	AccumulatedText *string    `json:"accumulatedText,omitempty"`
+	Usage           *float64   `json:"equipmentUsage"` // accumulated - baseline (+ initial); nil = 数据不足
+	LastSampledAt   *time.Time `json:"lastSampledAt"`
+	LastQuality     *string    `json:"lastQuality"`
+	Readings        int64      `json:"readings"`
+	Today           *float64   `json:"today"`
+	TrustState      *string    `json:"trustState"`      // OK | DECREASE_PENDING (nil = no data)
+	PendingRaw      *float64   `json:"pendingRawValue"` // latest raw value below the trusted mark
+	PendingSince    *time.Time `json:"pendingSince"`
+	BaselineKnown   bool       `json:"baselineKnown"` // initial usage of the current instance recorded (not NULL)
 }
 
 // Meters lists every meter with its state per source mode (one row per meter × mode present;
 // meters without data appear once with nil state).
 func Meters(ctx context.Context, db *sql.DB, assetID string) ([]MeterView, error) {
 	rows, err := db.QueryContext(ctx, `SELECT d.id,d.meter_code,p.point_code,d.metric,d.meter_kind,d.unit,d.scope,d.equipment_slot,d.formula,d.status,
-s.source_mode,s.runtime_device_id,s.last_raw_value,s.accumulated,
+s.source_mode,s.runtime_device_id,s.last_raw_value,COALESCE(s.last_raw_text,s.last_raw_value::text),s.accumulated,COALESCE(s.accumulated_text,s.accumulated::text),
 (SELECT s.accumulated - b.baseline_accumulated + b.initial_usage FROM equipment_meter_baselines b JOIN asset_equipment_installations e ON e.id=b.equipment_installation_id
   WHERE b.meter_id=d.id AND b.source_mode=s.source_mode AND e.semantic_slot=d.equipment_slot AND e.asset_id=d.asset_id AND e.valid_to IS NULL ORDER BY b.recorded_at DESC LIMIT 1),
 s.last_sampled_at,s.last_quality,COALESCE(s.readings,0),
@@ -186,7 +188,7 @@ WHERE d.asset_id=$1 ORDER BY p.point_code, d.metric, s.source_mode`, assetID)
 	out := []MeterView{}
 	for rows.Next() {
 		var v MeterView
-		if err = rows.Scan(&v.ID, &v.Code, &v.PointCode, &v.Metric, &v.Kind, &v.Unit, &v.Scope, &v.Slot, &v.Formula, &v.Status, &v.SourceMode, &v.Runtime, &v.LastRaw, &v.Accumulated, &v.Usage,
+		if err = rows.Scan(&v.ID, &v.Code, &v.PointCode, &v.Metric, &v.Kind, &v.Unit, &v.Scope, &v.Slot, &v.Formula, &v.Status, &v.SourceMode, &v.Runtime, &v.LastRaw, &v.LastRawText, &v.Accumulated, &v.AccumulatedText, &v.Usage,
 			&v.LastSampledAt, &v.LastQuality, &v.Readings, &v.Today, &v.TrustState, &v.PendingRaw, &v.PendingSince, &v.BaselineKnown); err != nil {
 			return nil, err
 		}

@@ -50,12 +50,18 @@ type persistedState struct {
 	Records []persistedRecord          `json:"records"`
 }
 
+type persistedEnvelope struct {
+	State       persistedState `json:"state"`
+	StateSHA256 string         `json:"stateSha256"`
+}
+
 // FileReliableStore is a single-writer, fsynced atomic durable store implementing ReliableStore
 // with zero CGO/external dependencies. Every commit atomically persists (facts/outbox + source_cursor),
 // enforces disk budget, verifies exact raw payload SHA-256 digests, and preserves per-stream FIFO order.
 type FileReliableStore struct {
 	mu          sync.Mutex
 	path        string
+	lockPath    string
 	budgetBytes int64
 	state       persistedState
 }
@@ -67,6 +73,19 @@ func OpenFileReliableStore(dir string, budgetBytes int64) (*FileReliableStore, e
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
+	lockPath := filepath.Join(dir, "store.lock")
+	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("reliable store directory locked by another instance (%s): %w", lockPath, err)
+	}
+	_, _ = fmt.Fprintf(lf, "pid=%d\n", os.Getpid())
+	_ = lf.Close()
+	cleanupLock := true
+	defer func() {
+		if cleanupLock {
+			_ = os.Remove(lockPath)
+		}
+	}()
 	path := filepath.Join(dir, "reliable_store.json")
 	st := persistedState{
 		Version: 1,
@@ -79,9 +98,15 @@ func OpenFileReliableStore(dir string, budgetBytes int64) (*FileReliableStore, e
 		return nil, err
 	}
 	if err == nil {
-		if err := json.Unmarshal(b, &st); err != nil || st.Version != 1 {
-			return nil, fmt.Errorf("%w: cannot decode reliable store", ErrStoreCorrupted)
+		var env persistedEnvelope
+		if err := json.Unmarshal(b, &env); err != nil || env.State.Version != 1 || len(env.StateSHA256) != 64 {
+			return nil, fmt.Errorf("%w: cannot decode reliable store envelope", ErrStoreCorrupted)
 		}
+		stateBytes, err := json.Marshal(env.State)
+		if err != nil || contractv2.PayloadDigest(stateBytes) != env.StateSHA256 {
+			return nil, fmt.Errorf("%w: whole-state checksum mismatch", ErrStoreCorrupted)
+		}
+		st = env.State
 		if st.Cursors == nil {
 			st.Cursors = map[string]persistedCursor{}
 		}
@@ -92,15 +117,24 @@ func OpenFileReliableStore(dir string, budgetBytes int64) (*FileReliableStore, e
 			}
 		}
 	}
+	cleanupLock = false
 	return &FileReliableStore{
 		path:        path,
+		lockPath:    lockPath,
 		budgetBytes: budgetBytes,
 		state:       st,
 	}, nil
 }
 
 func (s *FileReliableStore) flushLocked(candidate persistedState) error {
-	b, err := json.Marshal(candidate)
+	stateBytes, err := json.Marshal(candidate)
+	if err != nil {
+		return err
+	}
+	b, err := json.Marshal(persistedEnvelope{
+		State:       candidate,
+		StateSHA256: contractv2.PayloadDigest(stateBytes),
+	})
 	if err != nil {
 		return err
 	}
@@ -312,4 +346,15 @@ func (s *FileReliableStore) Depth(_ context.Context) (int64, error) {
 	return n, nil
 }
 
-func (s *FileReliableStore) Close() error { return nil }
+func (s *FileReliableStore) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lockPath != "" {
+		err := os.Remove(s.lockPath)
+		s.lockPath = ""
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}

@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
 import { listAlarms } from '../cloud/api';
+import { ApiError } from '../cloud/client';
 import { listAlarmInstances, ackAlarmInstance, type AlarmInstanceView } from '../cloud/maintenance';
 import { formatCloudTime } from '../cloud/format';
 import { useCloudQuery } from '../cloud/useCloudQuery';
@@ -26,6 +27,22 @@ const ackMut = useMutation({
     void queryClient.invalidateQueries({ queryKey: ['rf01-alarm-instances'] });
   },
   onError: (e: unknown) => {
+    instNotice.value = '';
+    if (e instanceof ApiError) {
+      if (e.status === 409) {
+        instError.value = '版本冲突：该告警实例已被他人更新，已自动刷新列表，请核对后重试。';
+        void queryClient.invalidateQueries({ queryKey: ['rf01-alarm-instances'] });
+        return;
+      }
+      if (e.status === 403) {
+        instError.value = '没有知悉确认权限（仅维护人员或管理员可操作）。';
+        return;
+      }
+      if (e.status === 404) {
+        instError.value = '告警实例不存在或不在当前授权项目范围内。';
+        return;
+      }
+    }
     instError.value = e instanceof Error ? e.message : '知悉确认失败';
   },
 });
@@ -126,8 +143,8 @@ const filtered = computed(() =>
         <button v-if="instCursor" @click="instCursor = undefined">回到首页</button>
         <button v-if="instances.data.value?.nextCursor" data-testid="rf01-alarm-next-page" @click="instCursor = instances.data.value?.nextCursor ?? undefined">下一页</button>
       </div>
-      <p v-if="instNotice" role="status">{{ instNotice }}</p>
-      <p v-if="instError" role="alert">{{ instError }}</p>
+      <p v-if="instNotice" role="status" data-testid="rf01-alarm-notice">{{ instNotice }}</p>
+      <p v-if="instError" role="alert" data-testid="rf01-alarm-error">{{ instError }}</p>
       <div v-if="instances.data.value?.items.length" class="table-wrap">
         <table>
           <thead>
@@ -142,7 +159,7 @@ const filtered = computed(() =>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="inst in instances.data.value.items" :key="inst.id" data-testid="rf01-alarm-instance">
+            <tr v-for="inst in instances.data.value.items" :key="inst.id" :data-alarm-id="inst.id" data-testid="rf01-alarm-instance">
               <td>{{ inst.assetId }} / {{ inst.runtimeId }}</td>
               <td><b>{{ inst.code }}</b><div>{{ inst.text }}</div></td>
               <td>{{ inst.severity }}</td>

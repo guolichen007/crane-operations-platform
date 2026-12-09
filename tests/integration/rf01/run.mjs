@@ -1,5 +1,5 @@
 // Isolated full-stack R-F01 verifier (T03, T06, T07/T08/T09/T10, T12, T13).
-// Spins up ephemeral loopback-only Docker containers (postgres:17.8-alpine + eclipse-mosquitto:2.0.22)
+// Spins up ephemeral loopback-only Docker containers (postgres:17.8-alpine + eclipse-mosquitto:2.0.23)
 // with temporary PKI/CRL generated in os.tmpdir(), executes the Go integration suite, and tears
 // everything down cleanly. Never touches production databases, production certs, or dev compose.
 import { spawnSync } from 'node:child_process';
@@ -30,12 +30,14 @@ const pgName = 'rf01-fullstack-pg';
 const mqName = 'rf01-fullstack-mq';
 const pgPort = 15433;
 const mqPort = 18883;
+// Target Mosquitto image aligned with deploy/compose/docker-compose.prod.yml:69.
+const mosquittoImage = process.env.RF01_MOSQUITTO_IMAGE || 'eclipse-mosquitto:2.0.23@sha256:6a332cc7a8dbe011cbc076180cbb76b37c6f0f55809682ea08e7980ef0112ad9';
 
 try {
   // 1. Generate ephemeral isolated CA, certs, CRL, and ACLv2 in os.tmpdir() (outside repo)
   run(go, ['run', './tests/integration/rf01/setup', '--out', workDir]);
 
-  // 2. Start isolated PostgreSQL 17.8 & Mosquitto 2.0.22 on loopback-only ports
+  // 2. Start isolated PostgreSQL 17.8 & Mosquitto 2.0.23 (exact prod digest) on loopback-only ports
   spawnSync(docker, ['rm', '-f', pgName, mqName], { stdio: 'ignore' });
   run(docker, [
     'run', '-d', '--name', pgName,
@@ -51,19 +53,25 @@ try {
     '-v', `${resolve('deploy/mosquitto/mosquitto.isolated-v2.conf')}:/mosquitto/config/mosquitto.conf:ro`,
     '-v', `${join(workDir, 'certs')}:/mosquitto/certs:ro`,
     '-v', `${join(workDir, 'acl')}:/mosquitto/acl:ro`,
-    'eclipse-mosquitto:2.0.22',
+    mosquittoImage,
   ]);
 
-  // Wait for PG readiness
+  // Wait for PG readiness and verify durability settings (fsync=on, synchronous_commit=on)
   for (let i = 0; i < 40; i++) {
     const r = spawnSync(docker, ['exec', pgName, 'pg_isready', '-U', 'crane_iso', '-d', 'crane_iso'], { stdio: 'ignore' });
     if (r.status === 0) break;
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
   }
+  const pgDur = spawnSync(docker, ['exec', pgName, 'psql', '-U', 'crane_iso', '-d', 'crane_iso', '-At', '-c', 'SHOW fsync; SHOW synchronous_commit;'], { encoding: 'utf8' });
+  console.log('RF01_MOSQUITTO_IMAGE=' + mosquittoImage);
+  console.log('RF01_PG_DURABILITY=' + pgDur.stdout.trim().replace(/\r?\n/g, ','));
+  if (pgDur.stdout.trim().replace(/\r?\n/g, ',') !== 'on,on') {
+    throw new Error('PostgreSQL durability settings not on,on: ' + pgDur.stdout);
+  }
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 800);
 
   // 3. Execute real-stack Go integration suite
-  run(go, ['test', '-v', '-count=1', '-timeout=120s', './services/cloud-api/internal/app', '-run', 'TestT03|TestT06|TestT13'], {
+  run(go, ['test', '-v', '-count=1', '-timeout=180s', './services/cloud-api/internal/app', '-run', 'TestT03|TestT06|TestT13|TestG02|TestG03'], {
     RF01_BROKER_URL: `tls://127.0.0.1:${mqPort}`,
     RF01_CERTS_DIR: join(workDir, 'certs'),
     RF01_ROGUE_DIR: join(workDir, 'rogue'),

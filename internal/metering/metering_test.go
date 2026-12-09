@@ -342,7 +342,7 @@ func TestThresholdsAlertsWorkOrderReplacementAndNextCycle(t *testing.T) {
 	if cnt(t, db, `SELECT count(*) FROM maintenance_schedules WHERE source_mode='REAL'`) != 0 {
 		t.Fatal("draft real rule evaluated")
 	}
-	if _, err := db.Exec(`UPDATE maintenance_rules SET approval_status='APPROVED',approved_by='mgr',approved_at=now(),effective_from=now()-interval '1 day' WHERE rule_code='LIFE-GANTRY-03'`); err != nil {
+	if _, err := db.Exec(`UPDATE maintenance_rules SET approval_status='APPROVED',approved_by='mgr',approved_at=$1,effective_from=$2 WHERE rule_code='LIFE-GANTRY-03'`, now, now.AddDate(0, 0, -1)); err != nil {
 		t.Fatal(err)
 	}
 	evs, _ = EvaluateAll(ctx, db, "LHK-CRANE-001", now)
@@ -357,6 +357,37 @@ func TestThresholdsAlertsWorkOrderReplacementAndNextCycle(t *testing.T) {
 	}
 	if !found || cnt(t, db, `SELECT count(*) FROM maintenance_alerts WHERE source_mode='REAL'`) != 0 {
 		t.Fatal("real evaluation missing or alerted without data")
+	}
+}
+
+// Q1.2: verify injected clock determinism across two distinct dates / cross-day boundary.
+func TestEvaluateAllCrossDateClockDeterminism(t *testing.T) {
+	db := lhk(t)
+	ctx := context.Background()
+	dates := []time.Time{
+		time.Date(2026, 11, 19, 15, 59, 0, 0, time.UTC), // 23:59 Asia/Shanghai
+		time.Date(2027, 1, 15, 16, 1, 0, 0, time.UTC),   // next day 00:01 Asia/Shanghai
+	}
+	for _, d := range dates {
+		if _, err := db.Exec(`UPDATE maintenance_rules SET approval_status='APPROVED',approved_by='mgr',approved_at=$1,effective_from=$2 WHERE rule_code='LIFE-GANTRY-03'`, d, d.AddDate(0, 0, -1)); err != nil {
+			t.Fatal(err)
+		}
+		evs, err := EvaluateAll(ctx, db, "LHK-CRANE-001", d)
+		if err != nil {
+			t.Fatalf("date %v eval err: %v", d, err)
+		}
+		found := false
+		for _, x := range evs {
+			if x.SourceMode == "REAL" {
+				found = true
+				if x.Status != StatusInsufficient {
+					t.Fatalf("date %v expected INSUFFICIENT_DATA, got %s", d, x.Status)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("date %v missing REAL evaluation", d)
+		}
 	}
 }
 

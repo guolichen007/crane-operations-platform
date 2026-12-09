@@ -65,11 +65,13 @@ func TestFileReliableStoreT07(t *testing.T) {
 		t.Fatal("persisted raw bytes mutated!")
 	}
 
-	// 4. Simulate crash/restart by reopening store from disk
+	// 4. Simulate crash/restart by closing lock & reopening store from disk
+	_ = store.Close()
 	reopened, err := realagent.OpenFileReliableStore(dir, 16*1024)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer reopened.Close()
 	if _, cur, _ := reopened.GetCursor(ctx, "meter:ns1"); cur != "cur-2" {
 		t.Fatalf("cursor lost across restart: got %q", cur)
 	}

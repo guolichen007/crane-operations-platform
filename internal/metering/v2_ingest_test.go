@@ -267,6 +267,55 @@ func TestV2ReliableMeteringDeduplicationTrustAndDailyT08T09(t *testing.T) {
 	}
 }
 
+// G04: End-to-end exact integer precision above IEEE-754 2^53 (9007199254740993 -> 9007199254740998)
+// through JSON -> Go ExactDecimal -> PostgreSQL numeric -> API MeterView (LastRawText / AccumulatedText).
+func TestV2ExactIntegerAbove2Pow53G04(t *testing.T) {
+	db := openIsolatedMeterDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	_, _, assetID, runtimeID := seedV2MeterEnv(t, db, now)
+	if _, err := commissioning.SetCapability(ctx, db, runtimeID, 0, commissioning.CapabilityInput{
+		CapabilityKey: commissioning.CapC3Meter("hoist.cycles"), State: commissioning.CapStateActive, EvidenceRef: "ev-g04",
+	}, "owner", "req-g04", now); err != nil {
+		t.Fatal(err)
+	}
+
+	envA, rawA := makeV2MeterEnv(t, "msg-big-1", 1, []contractv2.MeterSampleV2{{
+		MeterCode: "hoist.cycles", PointCode: "P-HOIST", Metric: "cycles", FactId: "f-big-1", SourceSeq: strp("1"),
+		CounterEpoch: strp("ce-big"), ObservedAt: &now, TimeBasis: "SOURCE_TIME", Unit: "count", Quality: "GOOD", Value: strp("9007199254740993"),
+	}}, now)
+	if r, err := IngestV2Meter(ctx, db, envA, rawA, now); err != nil || r.Ack.Result != "STORED" {
+		t.Fatalf("big-1 failed: %+v err=%v", r, err)
+	}
+	envB, rawB := makeV2MeterEnv(t, "msg-big-2", 2, []contractv2.MeterSampleV2{{
+		MeterCode: "hoist.cycles", PointCode: "P-HOIST", Metric: "cycles", FactId: "f-big-2", SourceSeq: strp("2"),
+		CounterEpoch: strp("ce-big"), ObservedAt: &now, TimeBasis: "SOURCE_TIME", Unit: "count", Quality: "GOOD", Value: strp("9007199254740998"),
+	}}, now.Add(time.Second))
+	if r, err := IngestV2Meter(ctx, db, envB, rawB, now.Add(time.Second)); err != nil || r.Ack.Result != "STORED" {
+		t.Fatalf("big-2 failed: %+v err=%v", r, err)
+	}
+
+	views, err := Meters(ctx, db, assetID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var checked bool
+	for _, mv := range views {
+		if mv.Code == "hoist.cycles" {
+			checked = true
+			if mv.LastRawText == nil || *mv.LastRawText != "9007199254740998" {
+				t.Fatalf("LastRawText = %v, want exact 9007199254740998", mv.LastRawText)
+			}
+			if mv.AccumulatedText == nil || *mv.AccumulatedText != "5" {
+				t.Fatalf("AccumulatedText = %v, want exact 5", mv.AccumulatedText)
+			}
+		}
+	}
+	if !checked {
+		t.Fatal("hoist.cycles not found in MeterView")
+	}
+}
+
 func openIsolatedMeterDB(t *testing.T) *sql.DB {
 	t.Helper()
 	return testsupport.Database(t)
