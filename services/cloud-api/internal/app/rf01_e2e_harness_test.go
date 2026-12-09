@@ -47,8 +47,6 @@ import (
 
 const (
 	e2eOIDCClient = "rf01-e2e-bff"
-	e2eOIDCSecret = "rf01-isolated-e2e-oidc-client-secret-32b"
-	e2ePassword   = "rf01-isolated-test-pass"
 )
 
 type e2eAuthCode struct {
@@ -59,23 +57,27 @@ type e2eAuthCode struct {
 }
 
 type e2eOIDCServer struct {
-	server *httptest.Server
-	key    *rsa.PrivateKey
-	mu     sync.Mutex
-	codes  map[string]e2eAuthCode
-	users  map[string]string // username -> subject
+	server       *httptest.Server
+	key          *rsa.PrivateKey
+	mu           sync.Mutex
+	codes        map[string]e2eAuthCode
+	users        map[string]string // username -> subject
+	clientSecret string
+	password     string
 }
 
-func newE2EOIDCServer(t *testing.T, users map[string]string) *e2eOIDCServer {
+func newE2EOIDCServer(t *testing.T, users map[string]string, clientSecret, password string) *e2eOIDCServer {
 	t.Helper()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := &e2eOIDCServer{
-		key:   key,
-		codes: map[string]e2eAuthCode{},
-		users: users,
+		key:          key,
+		codes:        map[string]e2eAuthCode{},
+		users:        users,
+		clientSecret: clientSecret,
+		password:     password,
 	}
 	s.server = httptest.NewTLSServer(http.HandlerFunc(s.serve))
 	t.Cleanup(s.server.Close)
@@ -132,7 +134,7 @@ func (s *e2eOIDCServer) serve(w http.ResponseWriter, r *http.Request) {
 			user := strings.TrimSpace(r.PostForm.Get("username"))
 			pass := r.PostForm.Get("password")
 			sub, ok := s.users[user]
-			if !ok || pass != e2ePassword {
+			if !ok || pass != s.password {
 				http.Error(w, "invalid credentials", 401)
 				return
 			}
@@ -173,7 +175,7 @@ func (s *e2eOIDCServer) serve(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 		digest := sha256.Sum256([]byte(r.PostForm.Get("code_verifier")))
 		challenge := base64.RawURLEncoding.EncodeToString(digest[:])
-		if client != e2eOIDCClient || secret != e2eOIDCSecret || !exists || subtle.ConstantTimeCompare([]byte(challenge), []byte(code.Challenge)) != 1 || r.PostForm.Get("redirect_uri") != code.Redirect {
+		if client != e2eOIDCClient || secret != s.clientSecret || !exists || subtle.ConstantTimeCompare([]byte(challenge), []byte(code.Challenge)) != 1 || r.PostForm.Get("redirect_uri") != code.Redirect {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(400)
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid_grant"})
@@ -459,13 +461,16 @@ VALUES('RULE-E2E-1','CRANE-RF01-E2E-1','R-E2E-CONTACTOR','大车总接触器寿�
 	}
 
 	// 3. Start real HTTPS OIDC Identity Provider & bind real users in PostgreSQL.
+	// Generate synthetic test credentials at runtime (never hardcoded literals).
+	runtimeOIDCSecret := platform.ID() + platform.ID()
+	runtimeLoginPass := platform.ID()
 	oidcUsers := map[string]string{
 		"e2e-admin":      "sub-e2e-admin",
 		"e2e-maintainer": "sub-e2e-maintainer",
 		"e2e-viewer":     "sub-e2e-viewer",
 		"e2e-p002":       "sub-e2e-p002",
 	}
-	oidcSrv := newE2EOIDCServer(t, oidcUsers)
+	oidcSrv := newE2EOIDCServer(t, oidcUsers, runtimeOIDCSecret, runtimeLoginPass)
 	userSpecs := []struct {
 		id, sub, name, project, role string
 	}{
@@ -542,8 +547,8 @@ VALUES('RULE-E2E-1','CRANE-RF01-E2E-1','R-E2E-CONTACTOR','大车总接触器寿�
 		PublicURL:    appSrv.URL,
 		Issuer:       oidcSrv.server.URL,
 		ClientID:     e2eOIDCClient,
-		ClientSecret: []byte(e2eOIDCSecret),
-		ServerSecret: []byte(strings.Repeat("rf01-e2e-server-secret-", 3)),
+		ClientSecret: []byte(runtimeOIDCSecret),
+		ServerSecret: []byte(platform.ID() + platform.ID()),
 		AbsoluteTTL:  time.Hour,
 		IdleTTL:      15 * time.Minute,
 		HTTPClient:   oidcSrv.server.Client(),
@@ -628,8 +633,8 @@ VALUES('RULE-E2E-1','CRANE-RF01-E2E-1','R-E2E-CONTACTOR','大车总接触器寿�
 		SourceNamespace:     &ns,
 		BindingRevision:     1,
 		ConfigRevision:      1,
-		AdapterKind:         "http_v1_2",
-		AdapterVersion:      "1.2.0",
+		AdapterKind:         "http_v1_2_ext",
+		AdapterVersion:      "1.2.0-ext",
 		SourceBaseURL:       &srcURL,
 		BrokerURL:           &brokerURL,
 		CertDir:             &certsDir,
@@ -791,7 +796,7 @@ VALUES('RULE-E2E-1','CRANE-RF01-E2E-1','R-E2E-CONTACTOR','大车总接触器寿�
 		"detailWorkOrderCo": detailWO.Code,
 		"ruleCode":          rule1Code,
 		"unknownRuleCode":   rule2Code,
-		"password":          e2ePassword,
+		"password":          runtimeLoginPass,
 	}, "", "  ")
 	if err != nil {
 		t.Fatal(err)

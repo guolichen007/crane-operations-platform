@@ -24,3 +24,10 @@
 # with these entries → no leaks; a newly committed synthetic value still fails (counter-proof).
 8a28f01878787fca1ce216ba15faf97bfbd55af5:tests/e2e/premium/p1-personnel.spec.ts:generic-api-key:59
 8a28f01878787fca1ce216ba15faf97bfbd55af5:tests/e2e/premium/p1-personnel.spec.ts:generic-api-key:82
+#
+# 2026-12-09 generic-api-key, commit 5fdda62 (feature/r-f01-first-crane-ingestion, already pushed;
+# history is NOT rewritten). Match is a synthetic local httptest OIDC harness literal in
+# services/cloud-api/internal/app/rf01_e2e_harness_test.go:51 (no real account, Keycloak, or external
+# credential exists). Replaced with runtime platform.ID() generation in the following R-F03 commit;
+# absent from branch tip. Classification: SYNTHETIC_TEST_FIXTURE, no rotation required.
+5fdda62f10cf10aa159eb8801ffd2fc40ad6b743:services/cloud-api/internal/app/rf01_e2e_harness_test.go:generic-api-key:51

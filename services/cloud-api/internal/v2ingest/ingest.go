@@ -17,9 +17,10 @@ import (
 )
 
 const (
-	DefaultFutureSkewTolerance = 30 * time.Second
-	DefaultConnFreshnessWindow = 90 * time.Second
-	DefaultObsFreshnessWindow  = 60 * time.Second
+	DefaultFutureSkewTolerance     = 30 * time.Second
+	DefaultConnFreshnessWindow     = 90 * time.Second
+	DefaultObsFreshnessWindow      = 60 * time.Second
+	maxDiagnosticHistoryPerRuntime = 2000
 )
 
 type Config struct {
@@ -49,21 +50,34 @@ type IngestResult struct {
 	Stored    int
 }
 
-// HandlePresence processes BIRTH, LWT, and DEATH strictly in the connection ordering domain.
-// An older bootSeq or older runtimeInstanceId never closes or overwrites a newer connection.
+// HandlePresence processes non-retained BIRTH, LWT, and DEATH in the connection ordering domain.
 func HandlePresence(ctx context.Context, db *sql.DB, env contractv2.Envelope, now time.Time) (IngestResult, error) {
+	return HandlePresenceWithOptions(ctx, db, env, now, false)
+}
+
+// HandlePresenceWithOptions processes BIRTH, LWT, and DEATH strictly in the connection ordering domain (R06).
+// A retained BIRTH is recorded as historical declaration only (connectivity='UNKNOWN', last_seen_at untouched)
+// and NEVER flips connectivity to ONLINE without fresh non-retained liveness evidence.
+func HandlePresenceWithOptions(ctx context.Context, db *sql.DB, env contractv2.Envelope, now time.Time, retained bool) (IngestResult, error) {
 	now = now.UTC()
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		return IngestResult{}, err
+		return IngestResult{Accepted: false, Code: "RETRY"}, err
 	}
 	defer tx.Rollback()
 
 	auth, err := commissioning.AuthorizeIngest(ctx, tx, env)
 	if err != nil {
-		return IngestResult{Accepted: false, Code: "UNAUTHORIZED"}, err
+		if commissioning.IsAuthorizationDenial(err) {
+			return IngestResult{Accepted: false, Code: "UNAUTHORIZED"}, err
+		}
+		return IngestResult{Accepted: false, Code: "RETRY"}, err
 	}
-	if !shouldAdvanceConn(ctx, tx, env) {
+	advance, err := shouldAdvanceConn(ctx, tx, env)
+	if err != nil {
+		return IngestResult{Accepted: false, Code: "RETRY"}, err
+	}
+	if !advance {
 		return IngestResult{Accepted: false, Code: "STALE_CONNECTION_ORDER", AssetID: auth.AssetID, RuntimeID: auth.RuntimeID}, nil
 	}
 
@@ -76,21 +90,30 @@ func HandlePresence(ctx context.Context, db *sql.DB, env contractv2.Envelope, no
 		if p.SourceNamespace != auth.SourceNamespace {
 			return IngestResult{Accepted: false, Code: "NAMESPACE_MISMATCH"}, fmt.Errorf("%w: sourceNamespace mismatch", commissioning.ErrUnauthorized)
 		}
+		connectivity := "ONLINE"
+		var lastSeen any = now
+		birthAt := now
+		if retained {
+			// R06: Retained BIRTH cannot prove live connectivity after broker/DB recovery.
+			connectivity = "UNKNOWN"
+			lastSeen = nil
+			birthAt = env.SentAt.UTC()
+		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO runtime_connection_state(
 runtime_id, runtime_instance_id, binding_revision, config_revision, boot_id, boot_seq, last_conn_sequence,
 connectivity, edge_health, controller_health, sensor_health, subscription_ready, software_version, source_namespace,
 last_birth_at, last_seen_at, disconnected_at, disconnect_reason, updated_at)
-VALUES($1,$2,$3,$4,$5,$6,$7,'ONLINE',$8,$9,$10,false,$11,$12,$13,$13,NULL,'NONE',$13)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,false,$12,$13,$14,$15,NULL,'NONE',$16)
 ON CONFLICT (runtime_id) DO UPDATE SET
 runtime_instance_id=excluded.runtime_instance_id, binding_revision=excluded.binding_revision, config_revision=excluded.config_revision,
 boot_id=excluded.boot_id, boot_seq=excluded.boot_seq, last_conn_sequence=excluded.last_conn_sequence,
-connectivity='ONLINE', edge_health=excluded.edge_health, controller_health=excluded.controller_health, sensor_health=excluded.sensor_health,
-software_version=excluded.software_version, source_namespace=excluded.source_namespace,
+connectivity=excluded.connectivity, edge_health=excluded.edge_health, controller_health=excluded.controller_health, sensor_health=excluded.sensor_health,
+subscription_ready=false, software_version=excluded.software_version, source_namespace=excluded.source_namespace,
 last_birth_at=excluded.last_birth_at, last_seen_at=excluded.last_seen_at, disconnected_at=NULL, disconnect_reason='NONE', updated_at=excluded.updated_at`,
 			env.DeviceId, env.RuntimeInstanceId, env.BindingRevision, env.ConfigRevision, env.BootId, env.BootSeq, env.Sequence,
-			p.EdgeHealth, p.ControllerHealth, p.SensorHealth, p.SoftwareVersion, p.SourceNamespace, now)
+			connectivity, p.EdgeHealth, p.ControllerHealth, p.SensorHealth, p.SoftwareVersion, p.SourceNamespace, birthAt, lastSeen, now)
 		if err != nil {
-			return IngestResult{}, err
+			return IngestResult{Accepted: false, Code: "RETRY"}, err
 		}
 	case "LWT", "DEATH":
 		p, err := contractv2.Payload[contractv2.DeathPayload](env)
@@ -108,13 +131,13 @@ connectivity='OFFLINE', edge_health='UNKNOWN', controller_health='UNKNOWN', sens
 subscription_ready=false, disconnected_at=excluded.disconnected_at, disconnect_reason=excluded.disconnect_reason, updated_at=excluded.updated_at`,
 			env.DeviceId, env.RuntimeInstanceId, env.BindingRevision, env.ConfigRevision, env.BootId, env.BootSeq, env.Sequence, now, p.Reason)
 		if err != nil {
-			return IngestResult{}, err
+			return IngestResult{Accepted: false, Code: "RETRY"}, err
 		}
 	default:
 		return IngestResult{Accepted: false, Code: "UNSUPPORTED_KIND"}, errors.New("not a presence kind")
 	}
 	if err := tx.Commit(); err != nil {
-		return IngestResult{}, err
+		return IngestResult{Accepted: false, Code: "RETRY"}, err
 	}
 	return IngestResult{Accepted: true, Code: "OK", AssetID: auth.AssetID, RuntimeID: auth.RuntimeID, Stored: 1}, nil
 }
@@ -125,15 +148,22 @@ func HandleHeartbeat(ctx context.Context, db *sql.DB, env contractv2.Envelope, n
 	now = now.UTC()
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		return IngestResult{}, err
+		return IngestResult{Accepted: false, Code: "RETRY"}, err
 	}
 	defer tx.Rollback()
 
 	auth, err := commissioning.AuthorizeIngest(ctx, tx, env)
 	if err != nil {
-		return IngestResult{Accepted: false, Code: "UNAUTHORIZED"}, err
+		if commissioning.IsAuthorizationDenial(err) {
+			return IngestResult{Accepted: false, Code: "UNAUTHORIZED"}, err
+		}
+		return IngestResult{Accepted: false, Code: "RETRY"}, err
 	}
-	if !shouldAdvanceConn(ctx, tx, env) {
+	advance, err := shouldAdvanceConn(ctx, tx, env)
+	if err != nil {
+		return IngestResult{Accepted: false, Code: "RETRY"}, err
+	}
+	if !advance {
 		return IngestResult{Accepted: false, Code: "STALE_CONNECTION_ORDER", AssetID: auth.AssetID, RuntimeID: auth.RuntimeID}, nil
 	}
 	p, err := contractv2.Payload[contractv2.HeartbeatPayload](env)
@@ -177,7 +207,10 @@ func HandleSnapshot(ctx context.Context, db *sql.DB, env contractv2.Envelope, cf
 
 	auth, err := commissioning.AuthorizeIngest(ctx, tx, env)
 	if err != nil {
-		return IngestResult{Accepted: false, Code: "UNAUTHORIZED"}, err
+		if commissioning.IsAuthorizationDenial(err) {
+			return IngestResult{Accepted: false, Code: "UNAUTHORIZED"}, err
+		}
+		return IngestResult{Accepted: false, Code: "RETRY"}, err
 	}
 	var srcNS, srcEpoch string
 	var obs []contractv2.Observation
@@ -278,37 +311,47 @@ time_basis=excluded.time_basis, received_at=excluded.received_at, boot_id=exclud
 		}
 	}
 
+	// R09: Enforce bounded retention on diagnostic observation history per runtime.
+	if stored > 0 {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM runtime_diagnostic_observations
+WHERE runtime_id=$1 AND id IN (
+  SELECT id FROM runtime_diagnostic_observations WHERE runtime_id=$1 ORDER BY received_at DESC, id DESC OFFSET $2
+)`, env.DeviceId, maxDiagnosticHistoryPerRuntime); err != nil {
+			return IngestResult{Accepted: false, Code: "RETRY"}, err
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
-		return IngestResult{}, err
+		return IngestResult{Accepted: false, Code: "RETRY"}, err
 	}
 	return IngestResult{Accepted: true, Code: "OK", AssetID: auth.AssetID, RuntimeID: auth.RuntimeID, Stored: stored}, nil
 }
 
-func shouldAdvanceConn(ctx context.Context, tx *sql.Tx, env contractv2.Envelope) bool {
+func shouldAdvanceConn(ctx context.Context, tx *sql.Tx, env contractv2.Envelope) (bool, error) {
 	var curInst, curBootID string
 	var curBind, curCfg, curBootSeq, curSeq int64
 	err := tx.QueryRowContext(ctx, `SELECT runtime_instance_id, binding_revision, config_revision, boot_id, boot_seq, last_conn_sequence
 FROM runtime_connection_state WHERE runtime_id=$1 FOR UPDATE`, env.DeviceId).
 		Scan(&curInst, &curBind, &curCfg, &curBootID, &curBootSeq, &curSeq)
 	if errors.Is(err, sql.ErrNoRows) {
-		return true
+		return true, nil
 	}
 	if err != nil {
-		return false
+		return false, err
 	}
 	if env.BindingRevision != curBind {
-		return env.BindingRevision > curBind
+		return env.BindingRevision > curBind, nil
 	}
 	if env.ConfigRevision != curCfg {
-		return env.ConfigRevision > curCfg
+		return env.ConfigRevision > curCfg, nil
 	}
 	if env.RuntimeInstanceId != curInst {
-		return false
+		return false, nil
 	}
 	if env.BootSeq != curBootSeq {
-		return env.BootSeq > curBootSeq
+		return env.BootSeq > curBootSeq, nil
 	}
-	return env.BootId == curBootID && env.Sequence > curSeq
+	return env.BootId == curBootID && env.Sequence > curSeq, nil
 }
 
 // DiagnosticSignalView is the sanitized read-only view of one diagnostic signal.
@@ -404,17 +447,21 @@ FROM runtime_diagnostic_latest WHERE runtime_id=$1 ORDER BY signal_code`, comm.R
 		if err := rows.Scan(&s.SignalCode, &s.ValueKind, &s.NumberValue, &s.EnumValue, &s.BoolValue, &s.Unit, &s.Quality, &s.ObservedAt, &s.SourceTime, &s.TimeBasis, &s.ReceivedAt); err != nil {
 			return out, err
 		}
-		s.Freshness = computeFreshness(s.Quality, s.ObservedAt, now, cfg.ObsFreshnessWindow)
+		s.Freshness = computeFreshness(s.Quality, s.ObservedAt, now, cfg.ObsFreshnessWindow, cfg.FutureSkewTolerance)
 		out.Observations = append(out.Observations, s)
 	}
 	return out, rows.Err()
 }
 
-func computeFreshness(quality string, observedAt *time.Time, now time.Time, window time.Duration) string {
+func computeFreshness(quality string, observedAt *time.Time, now time.Time, window, futureSkew time.Duration) string {
 	if quality == "MISSING" {
 		return "MISSING"
 	}
 	if observedAt == nil {
+		return "UNKNOWN"
+	}
+	// R09: Future-skewed observations (beyond tolerance) MUST NOT be labeled FRESH.
+	if observedAt.After(now.Add(futureSkew)) {
 		return "UNKNOWN"
 	}
 	if now.Sub(*observedAt) > window {

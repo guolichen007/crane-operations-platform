@@ -47,13 +47,14 @@ func IngestV2AlarmEvent(ctx context.Context, db *sql.DB, env contractv2.Envelope
 		Ack: contractv2.DataAckPayload{
 			SourceMessageId:     env.MessageId,
 			SourcePayloadDigest: digest,
-			Result:              "REJECTED",
+			Result:              "RETRY",
 			Code:                "INTERNAL_ERROR",
 		},
 	}
 
 	ev, err := contractv2.Payload[contractv2.AlarmEventPayload](env)
 	if err != nil {
+		res.Ack.Result = "REJECTED"
 		res.Ack.Code = "BAD_PAYLOAD"
 		return res, err
 	}
@@ -68,11 +69,23 @@ func IngestV2AlarmEvent(ctx context.Context, db *sql.DB, env contractv2.Envelope
 
 	auth, err := commissioning.AuthorizeIngest(ctx, tx, env)
 	if err != nil {
+		if !commissioning.IsAuthorizationDenial(err) {
+			res.Ack.Result = "RETRY"
+			res.Ack.Code = "DB_AUTH_ERROR"
+			return res, err
+		}
+		if commissioning.IsTransientPause(err) {
+			res.Ack.Result = "RETRY"
+			res.Ack.Code = "RUNTIME_PAUSED"
+			return res, err
+		}
+		res.Ack.Result = "REJECTED"
 		res.Ack.Code = "UNAUTHORIZED"
 		return res, err
 	}
 	res.AssetID = auth.AssetID
 	if ev.SourceNamespace != auth.SourceNamespace {
+		res.Ack.Result = "REJECTED"
 		res.Ack.Code = "NAMESPACE_MISMATCH"
 		return res, fmt.Errorf("%w: sourceNamespace mismatch", commissioning.ErrUnauthorized)
 	}
@@ -112,9 +125,23 @@ func IngestV2AlarmEvent(ctx context.Context, db *sql.DB, env contractv2.Envelope
 		return res, nil
 	}
 
-	// Require C4 alarm capability to be ACTIVE (either wildcard scope "default" or conditionKey prefix).
-	if !auth.HasActiveCapability(commissioning.CapC4Alarm("default")) && !auth.HasActiveCapability(commissioning.CapC4Alarm(ev.ConditionKey)) {
-		return reject("CAPABILITY_NOT_ACTIVE", "C4 alarm capability not ACTIVE")
+	// R04: Require C4 alarm capability ACTIVE and event time >= effective_from (unless timeBasis UNKNOWN with no effective_from violation).
+	okDef, reasonDef := auth.HasActiveCapabilityAt(commissioning.CapC4Alarm("default"), ev.OccurredAt)
+	okCond, reasonCond := auth.HasActiveCapabilityAt(commissioning.CapC4Alarm(ev.ConditionKey), ev.OccurredAt)
+	if !okDef && !okCond {
+		if reasonDef == "CAPABILITY_PAUSED" || reasonCond == "CAPABILITY_PAUSED" {
+			res.Ack.Result = "RETRY"
+			res.Ack.Code = "CAPABILITY_PAUSED"
+			return res, fmt.Errorf("%w: C4 alarm capability PAUSED", commissioning.ErrTemporarilyPaused)
+		}
+		code := reasonDef
+		if code == "CAPABILITY_NOT_CONFIGURED" && reasonCond != "CAPABILITY_NOT_CONFIGURED" {
+			code = reasonCond
+		}
+		if code == "" || code == "CAPABILITY_NOT_CONFIGURED" {
+			code = "CAPABILITY_NOT_ACTIVE"
+		}
+		return reject(code, "C4 alarm capability check failed: "+code)
 	}
 
 	semDig := alarmSemanticDigest(ev)
@@ -273,12 +300,13 @@ func ReconcileV2AlarmState(ctx context.Context, db *sql.DB, env contractv2.Envel
 		Ack: contractv2.DataAckPayload{
 			SourceMessageId:     env.MessageId,
 			SourcePayloadDigest: digest,
-			Result:              "REJECTED",
+			Result:              "RETRY",
 			Code:                "INTERNAL_ERROR",
 		},
 	}
 	snap, err := contractv2.Payload[contractv2.AlarmStatePayload](env)
 	if err != nil {
+		res.Ack.Result = "REJECTED"
 		res.Ack.Code = "BAD_PAYLOAD"
 		return res, err
 	}
@@ -292,16 +320,29 @@ func ReconcileV2AlarmState(ctx context.Context, db *sql.DB, env contractv2.Envel
 
 	auth, err := commissioning.AuthorizeIngest(ctx, tx, env)
 	if err != nil {
+		if !commissioning.IsAuthorizationDenial(err) {
+			res.Ack.Result = "RETRY"
+			res.Ack.Code = "DB_AUTH_ERROR"
+			return res, err
+		}
+		if commissioning.IsTransientPause(err) {
+			res.Ack.Result = "RETRY"
+			res.Ack.Code = "RUNTIME_PAUSED"
+			return res, err
+		}
+		res.Ack.Result = "REJECTED"
 		res.Ack.Code = "UNAUTHORIZED"
 		return res, err
 	}
 	res.AssetID = auth.AssetID
 	if snap.SourceNamespace != auth.SourceNamespace {
+		res.Ack.Result = "REJECTED"
 		res.Ack.Code = "NAMESPACE_MISMATCH"
 		return res, fmt.Errorf("%w: sourceNamespace mismatch", commissioning.ErrUnauthorized)
 	}
 	if ack, found, err := lookupReceipt(ctx, tx, env.DeviceId, env.MessageId, digest); err != nil {
 		res.Ack.Result = "RETRY"
+		res.Ack.Code = "RECEIPT_LOOKUP_ERROR"
 		return res, err
 	} else if found {
 		res.Ack = ack
@@ -309,12 +350,34 @@ func ReconcileV2AlarmState(ctx context.Context, db *sql.DB, env contractv2.Envel
 		return res, nil
 	}
 
-	if !auth.HasActiveCapability(commissioning.CapC4Alarm("default")) && !auth.HasActiveCapability(commissioning.CapC4Alarm(snap.Scope)) {
+	asOf := snap.AsOf
+	okDef, reasonDef := auth.HasActiveCapabilityAt(commissioning.CapC4Alarm("default"), &asOf)
+	okScope, reasonScope := auth.HasActiveCapabilityAt(commissioning.CapC4Alarm(snap.Scope), &asOf)
+	if !okDef && !okScope {
+		if reasonDef == "CAPABILITY_PAUSED" || reasonScope == "CAPABILITY_PAUSED" {
+			res.Ack.Result = "RETRY"
+			res.Ack.Code = "CAPABILITY_PAUSED"
+			return res, fmt.Errorf("%w: C4 alarm capability PAUSED", commissioning.ErrTemporarilyPaused)
+		}
 		_ = tx.Rollback()
-		rtx, _ := db.BeginTx(ctx, nil)
+		rtx, rerr := db.BeginTx(ctx, nil)
+		if rerr != nil {
+			res.Ack.Result = "RETRY"
+			res.Ack.Code = "DB_RETRY"
+			return res, rerr
+		}
 		defer rtx.Rollback()
-		ack, _ := writeReceipt(ctx, rtx, env, digest, "REJECTED", "CAPABILITY_NOT_ACTIVE", "C4 alarm capability not ACTIVE", now)
-		_ = rtx.Commit()
+		ack, werr := writeReceipt(ctx, rtx, env, digest, "REJECTED", "CAPABILITY_NOT_ACTIVE", "C4 alarm capability not ACTIVE", now)
+		if werr != nil {
+			res.Ack.Result = "RETRY"
+			res.Ack.Code = "RECEIPT_WRITE_ERROR"
+			return res, werr
+		}
+		if cerr := rtx.Commit(); cerr != nil {
+			res.Ack.Result = "RETRY"
+			res.Ack.Code = "RECEIPT_COMMIT_ERROR"
+			return res, cerr
+		}
 		res.Ack = ack
 		return res, nil
 	}

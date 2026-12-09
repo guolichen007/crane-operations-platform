@@ -51,20 +51,21 @@ func CapC3Meter(meterCode string) string { return "C3:METER:" + meterCode }
 func CapC4Alarm(scope string) string     { return "C4:ALARM:" + scope }
 
 var (
-	ErrRequest          = errors.New("invalid commissioning request")
-	ErrDigestMismatch   = errors.New("commissioning state changed since approved plan; re-plan required")
-	ErrNotApplicable    = errors.New("commissioning plan contains conflict or invalid entry")
-	ErrActorRequired    = errors.New("explicit administrator actor required")
-	ErrNotFound         = errors.New("commissioning record not found")
-	ErrConflict         = errors.New("commissioning row version or authority conflict")
-	ErrTransition       = errors.New("invalid commissioning state transition")
-	ErrUnauthorized     = errors.New("runtime not authorized for V2 REAL ingest")
-	ErrForbiddenTarget  = errors.New("target database is blocked for isolated commissioning")
-	idPattern           = regexp.MustCompile(`^[A-Za-z0-9_-]{1,80}$`)
-	namespacePattern    = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,80}$`)
-	capabilityPattern   = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,160}$`)
-	sha256Pattern       = regexp.MustCompile(`^([a-f0-9]{64})?$`)
-	forbiddenProdDBName = map[string]bool{"u-dao-crane-ops": true, "crane_prod": true, "crane_production": true}
+	ErrRequest           = errors.New("invalid commissioning request")
+	ErrDigestMismatch    = errors.New("commissioning state changed since approved plan; re-plan required")
+	ErrNotApplicable     = errors.New("commissioning plan contains conflict or invalid entry")
+	ErrActorRequired     = errors.New("explicit administrator actor required")
+	ErrNotFound          = errors.New("commissioning record not found")
+	ErrConflict          = errors.New("commissioning row version or authority conflict")
+	ErrTransition        = errors.New("invalid commissioning state transition")
+	ErrUnauthorized      = errors.New("runtime not authorized for V2 REAL ingest")
+	ErrTemporarilyPaused = errors.New("runtime commissioning temporarily paused or not yet active")
+	ErrForbiddenTarget   = errors.New("target database is blocked for isolated commissioning")
+	idPattern            = regexp.MustCompile(`^[A-Za-z0-9_-]{1,80}$`)
+	namespacePattern     = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,80}$`)
+	capabilityPattern    = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,160}$`)
+	sha256Pattern        = regexp.MustCompile(`^([a-f0-9]{64})?$`)
+	forbiddenProdDBName  = map[string]bool{"u-dao-crane-ops": true, "crane_prod": true, "crane_production": true}
 
 	// External revocation list (independent of PostgreSQL snapshot state, e.g. from PKI CRL / deployment manifest).
 	// Prevents a pre-revoke DB backup restore from resurrecting a revoked REAL runtime identity.
@@ -216,12 +217,51 @@ type AuthContext struct {
 	Capabilities      map[string]CapabilityView
 }
 
+// IsAuthorizationDenial returns true when err represents an explicit business/commissioning refusal
+// rather than an infrastructure/database error (R03).
+func IsAuthorizationDenial(err error) bool {
+	return errors.Is(err, ErrUnauthorized) || errors.Is(err, ErrTemporarilyPaused)
+}
+
+// IsTransientPause returns true when the runtime is in a recoverable paused/pre-active state
+// where reliable facts should be retried later rather than permanently dropped as REJECTED (R03).
+func IsTransientPause(err error) bool {
+	return errors.Is(err, ErrTemporarilyPaused)
+}
+
 func (a AuthContext) HasActiveCapability(key string) bool {
 	c, ok := a.Capabilities[key]
 	if !ok {
 		return false
 	}
 	return c.State == CapStateActive && c.BindingRevision == a.BindingRevision && c.ConfigRevision == a.ConfigRevision
+}
+
+// HasActiveCapabilityAt enforces BOTH active state/revisions AND the capability effective_from
+// activation boundary so pre-activation diagnostic facts cannot silently enter formal ledgers (R04).
+func (a AuthContext) HasActiveCapabilityAt(key string, factTime *time.Time) (bool, string) {
+	c, ok := a.Capabilities[key]
+	if !ok {
+		return false, "CAPABILITY_NOT_CONFIGURED"
+	}
+	if c.State != CapStateActive {
+		if c.State == CapStatePaused {
+			return false, "CAPABILITY_PAUSED"
+		}
+		return false, "CAPABILITY_NOT_ACTIVE"
+	}
+	if c.BindingRevision != a.BindingRevision || c.ConfigRevision != a.ConfigRevision {
+		return false, "CAPABILITY_REVISION_MISMATCH"
+	}
+	if c.EffectiveFrom != nil {
+		if factTime == nil {
+			return false, "FACT_TIME_UNKNOWN_FOR_EFFECTIVE_FROM"
+		}
+		if factTime.UTC().Before(c.EffectiveFrom.UTC()) {
+			return false, "BEFORE_CAPABILITY_EFFECTIVE_FROM"
+		}
+	}
+	return true, ""
 }
 
 func (a AuthContext) HasDiagnosticOrActive(key string) bool {
@@ -713,7 +753,7 @@ func SetCapability(ctx context.Context, db *sql.DB, runtimeID string, expectedCa
 		effectiveFrom = sql.NullTime{Time: now.UTC(), Valid: true}
 	}
 	if exists {
-		if _, err := tx.ExecContext(ctx, `UPDATE runtime_capability_activation SET state=$3, binding_revision=$4, config_revision=$5, effective_from=COALESCE($6, effective_from), evidence_ref=$7, decided_by=$8, decided_at=$9, row_version=row_version+1, updated_at=$9 WHERE runtime_id=$1 AND capability_key=$2`,
+		if _, err := tx.ExecContext(ctx, `UPDATE runtime_capability_activation SET state=$3, binding_revision=$4, config_revision=$5, effective_from=CASE WHEN binding_revision=$4 AND config_revision=$5 AND effective_from IS NOT NULL THEN effective_from ELSE COALESCE($6, effective_from) END, evidence_ref=$7, decided_by=$8, decided_at=$9, row_version=row_version+1, updated_at=$9 WHERE runtime_id=$1 AND capability_key=$2`,
 			runtimeID, in.CapabilityKey, in.State, bindRev, cfgRev, effectiveFrom, strings.TrimSpace(in.EvidenceRef), actor, now.UTC()); err != nil {
 			return CapabilityView{}, err
 		}
@@ -746,7 +786,8 @@ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,1,$9)`,
 }
 
 // AuthorizeIngest validates a V2 REAL message directly against PostgreSQL commissioning state
-// (never trusts an in-memory cache alone). Works with either *sql.DB or *sql.Tx.
+// with FOR SHARE locking in deterministic order (runtime_commissioning -> runtime_capability_activation)
+// so concurrent PAUSE/REVOKE commits linearize cleanly against ingest transactions (R03, R04).
 func AuthorizeIngest(ctx context.Context, q interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
@@ -763,7 +804,8 @@ rc.state, rc.protocol_version, rc.runtime_instance_id, rc.source_namespace, rc.b
 FROM devices d
 JOIN projects p ON p.id = d.project_id
 JOIN runtime_commissioning rc ON rc.runtime_id = d.id
-WHERE d.id = $1`, env.DeviceId).Scan(
+WHERE d.id = $1
+FOR SHARE OF rc`, env.DeviceId).Scan(
 		&devProject, &devSource, &devAsset, &projectTenant,
 		&auth.State, &proto, &auth.RuntimeInstanceID, &auth.SourceNamespace, &auth.BindingRevision, &auth.ConfigRevision, &auth.SyntheticFixture,
 	)
@@ -782,6 +824,9 @@ WHERE d.id = $1`, env.DeviceId).Scan(
 	if proto != 2 || env.SchemaVersion != 2 {
 		return AuthContext{}, fmt.Errorf("%w: protocol version mismatch", ErrUnauthorized)
 	}
+	if auth.State == StatePaused {
+		return AuthContext{}, fmt.Errorf("%w (%w): commissioning state is %s", ErrUnauthorized, ErrTemporarilyPaused, auth.State)
+	}
 	if auth.State != StateApproved && auth.State != StateDiagnostic {
 		return AuthContext{}, fmt.Errorf("%w: commissioning state is %s", ErrUnauthorized, auth.State)
 	}
@@ -798,7 +843,7 @@ WHERE d.id = $1`, env.DeviceId).Scan(
 	auth.AssetID = devAsset.String
 	auth.ProjectID = devProject
 	auth.TenantID = projectTenant
-	caps, err := listCapabilities(ctx, q, env.DeviceId)
+	caps, err := listCapabilitiesForShare(ctx, q, env.DeviceId)
 	if err != nil {
 		return AuthContext{}, err
 	}
@@ -807,6 +852,26 @@ WHERE d.id = $1`, env.DeviceId).Scan(
 		auth.Capabilities[c.CapabilityKey] = c
 	}
 	return auth, nil
+}
+
+func listCapabilitiesForShare(ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, runtimeID string) ([]CapabilityView, error) {
+	rows, err := q.QueryContext(ctx, `SELECT runtime_id, capability_key, state, binding_revision, config_revision, effective_from, evidence_ref, decided_by, decided_at, row_version, updated_at
+FROM runtime_capability_activation WHERE runtime_id=$1 ORDER BY capability_key FOR SHARE`, runtimeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []CapabilityView{}
+	for rows.Next() {
+		var c CapabilityView
+		if err := rows.Scan(&c.RuntimeID, &c.CapabilityKey, &c.State, &c.BindingRevision, &c.ConfigRevision, &c.EffectiveFrom, &c.EvidenceRef, &c.DecidedBy, &c.DecidedAt, &c.RowVersion, &c.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
 }
 
 func GetByRuntime(ctx context.Context, db *sql.DB, runtimeID string) (CommissioningView, error) {

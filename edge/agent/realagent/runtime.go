@@ -252,6 +252,13 @@ func (ct *ConnectionTracker) Status() (gen int64, connected, subReady, birthSent
 	return ct.gen, ct.connected, ct.subReady, ct.connected && ct.birthSentGen == ct.gen
 }
 
+// connFenceBlock reserves a disjoint sequence block per MQTT connection generation (R06, aligned
+// with R-E07 V1 connection fencing). Within generation k, BIRTH/HEARTBEAT/DEATH allocate from
+// [(k-1)*B + 1, k*B - 1], while the broker Will (LWT) reserves the terminal sequence k*B.
+// Thus a current Will ALWAYS terminates its own connection even after thousands of heartbeats,
+// while a delayed Will from generation k (k*B) can NEVER close generation k+1 (starts at k*B + 1).
+const connFenceBlock = int64(1 << 28)
+
 // Agent runs the 4 decoupled REAL Edge responsibilities in one Go process.
 type Agent struct {
 	cfg       Config
@@ -263,17 +270,26 @@ type Agent struct {
 	logger    *slog.Logger
 	nowFn     func() time.Time
 
-	bootID       boot.Identity
-	seq          atomic.Int64
-	snapshotCnt  atomic.Int64
-	birthFails   atomic.Int64
-	cursorGapCnt atomic.Int64
-	outboxFull   atomic.Bool
+	bootID           boot.Identity
+	seq              atomic.Int64
+	connSeqMu        sync.Mutex
+	connEpoch        int64
+	connBaseSeq      int64
+	connOffset       int64
+	snapshotCnt      atomic.Int64
+	birthFails       atomic.Int64
+	cursorGapCnt     atomic.Int64
+	oversizedDropCnt atomic.Int64
+	outboxFull       atomic.Bool
 }
 
 func NewAgent(cfg Config, adapter SourceAdapter, transport Transport, reliable ReliableStore, logger *slog.Logger) (*Agent, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
+	}
+	// R02 fail-closed: enableReliable=true MUST NEVER run silently with a nil ReliableStore!
+	if cfg.EnableReliable && reliable == nil {
+		return nil, fmt.Errorf("%w: enableReliable=true requires a non-nil qualified ReliableStore", ErrInvalidConfig)
 	}
 	if adapter == nil {
 		adapter = NewHTTPV12Adapter(cfg, nil, nil)
@@ -310,11 +326,42 @@ func (a *Agent) Latest() *LatestStore                       { return a.latest }
 func (a *Agent) SnapshotCount() int64                       { return a.snapshotCnt.Load() }
 func (a *Agent) BirthFailures() int64                       { return a.birthFails.Load() }
 func (a *Agent) CursorGaps() int64                          { return a.cursorGapCnt.Load() }
+func (a *Agent) OversizedDrops() int64                      { return a.oversizedDropCnt.Load() }
 func (a *Agent) BootIdentity() boot.Identity                { return a.bootID }
 func (a *Agent) ConnectionState() (int64, bool, bool, bool) { return a.conn.Status() }
 
-func (a *Agent) nextEnvelope(kind string, payload any) (contractv2.Envelope, []byte, error) {
-	seq := a.seq.Add(1)
+func (a *Agent) beginConnectionFence() (willSeq int64, err error) {
+	a.connSeqMu.Lock()
+	defer a.connSeqMu.Unlock()
+	a.connEpoch++
+	willSeq = a.connEpoch * connFenceBlock
+	if willSeq <= 0 || willSeq > contractv2.MaxSafeInt {
+		return 0, errors.New("v2 connection fence sequence exhausted safe integer range")
+	}
+	a.connBaseSeq = (a.connEpoch - 1) * connFenceBlock
+	a.connOffset = 0
+	return willSeq, nil
+}
+
+func (a *Agent) nextConnSeq() (int64, error) {
+	a.connSeqMu.Lock()
+	defer a.connSeqMu.Unlock()
+	if a.connEpoch == 0 {
+		a.connEpoch = 1
+		a.connBaseSeq = 0
+	}
+	a.connOffset++
+	if a.connOffset >= connFenceBlock-1 {
+		return 0, errors.New("v2 connection block sequence exhausted")
+	}
+	seq := a.connBaseSeq + a.connOffset
+	if seq <= 0 || seq > contractv2.MaxSafeInt {
+		return 0, errors.New("v2 sequence exhausted safe integer range")
+	}
+	return seq, nil
+}
+
+func (a *Agent) buildEnvelope(kind string, seq int64, payload any) (contractv2.Envelope, []byte, error) {
 	if seq <= 0 || seq > contractv2.MaxSafeInt {
 		return contractv2.Envelope{}, nil, errors.New("v2 sequence exhausted safe integer range")
 	}
@@ -345,6 +392,18 @@ func (a *Agent) nextEnvelope(kind string, payload any) (contractv2.Envelope, []b
 		return contractv2.Envelope{}, nil, err
 	}
 	return env, raw, nil
+}
+
+func (a *Agent) nextEnvelope(kind string, payload any) (contractv2.Envelope, []byte, error) {
+	return a.buildEnvelope(kind, a.seq.Add(1), payload)
+}
+
+func (a *Agent) nextConnEnvelope(kind string, payload any) (contractv2.Envelope, []byte, error) {
+	seq, err := a.nextConnSeq()
+	if err != nil {
+		return contractv2.Envelope{}, nil, err
+	}
+	return a.buildEnvelope(kind, seq, payload)
 }
 
 // Run starts exclusive directory lock, boot counter, local acquisition, reliable collection,
@@ -394,7 +453,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	// Graceful DEATH publish (best-effort with bounded timeout); preserve all local files.
 	deathCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	if topic, err := contractv2.Topic(*a.cfg.TenantID, *a.cfg.ProjectID, *a.cfg.RuntimeDeviceID, "presence"); err == nil {
-		if _, raw, err := a.nextEnvelope("DEATH", contractv2.DeathPayload{Reason: "GRACEFUL"}); err == nil {
+		if _, raw, err := a.nextConnEnvelope("DEATH", contractv2.DeathPayload{Reason: "GRACEFUL"}); err == nil {
 			_ = a.transport.PublishRaw(deathCtx, topic, 1, true, raw)
 		}
 	}
@@ -445,28 +504,63 @@ func (a *Agent) runReliableCollector(ctx context.Context) {
 		if err != nil {
 			return
 		}
-		// Group by meterCode (at most 1 per meterCode per batch; split if payload approaches 24KiB).
-		env, raw, err := a.nextEnvelope("METER", contractv2.MeterBatchPayload{
-			SourceNamespace: res.SourceNamespace,
-			SourceEpoch:     res.SourceEpoch,
-			Samples:         res.Samples,
-		})
-		if err != nil {
-			return
+		// R09: Actually split samples into batches so at most 1 sample per meterCode appears in a batch
+		// and each serialized V2 envelope stays within 24 KiB (and CheckPacketSize).
+		const maxBatchBytes = 24 * 1024
+		flushBatch := func(batch []contractv2.MeterSampleV2) {
+			if len(batch) == 0 {
+				return
+			}
+			env, raw, err := a.nextEnvelope("METER", contractv2.MeterBatchPayload{
+				SourceNamespace: res.SourceNamespace,
+				SourceEpoch:     res.SourceEpoch,
+				Samples:         batch,
+			})
+			if err != nil || contractv2.CheckPacketSize(topic, raw) != nil {
+				a.oversizedDropCnt.Add(1)
+				a.logger.Warn("meter batch exceeds V2 packet budget; gap recorded", "event", "meter_batch_oversized", "samples", len(batch), "bytes", len(raw))
+				return
+			}
+			streamKey := "meter:" + res.SourceNamespace
+			if len(batch) == 1 {
+				streamKey = "meter:" + res.SourceNamespace + ":" + batch[0].MeterCode
+			}
+			item := OutboxItem{
+				StreamKey: streamKey,
+				MessageID: env.MessageId,
+				Topic:     topic,
+				Payload:   raw,
+				Digest:    contractv2.PayloadDigest(raw),
+				CreatedAt: a.nowFn().UTC(),
+				State:     "PENDING",
+			}
+			if err := a.reliable.CommitFactsAndCursor(ctx, item.StreamKey, res.SourceEpoch, "", "", []OutboxItem{item}); err != nil {
+				a.outboxFull.Store(true)
+				a.logger.Warn("reliable meter commit paused", "event", "reliable_commit_error", "err", err.Error())
+			}
 		}
-		item := OutboxItem{
-			StreamKey: "meter:" + res.SourceNamespace,
-			MessageID: env.MessageId,
-			Topic:     topic,
-			Payload:   raw,
-			Digest:    contractv2.PayloadDigest(raw),
-			CreatedAt: a.nowFn().UTC(),
-			State:     "PENDING",
+
+		curBatch := make([]contractv2.MeterSampleV2, 0, len(res.Samples))
+		seenCode := map[string]bool{}
+		for _, s := range res.Samples {
+			if seenCode[s.MeterCode] {
+				flushBatch(curBatch)
+				curBatch = curBatch[:0]
+				seenCode = map[string]bool{}
+			}
+			candidate := append(curBatch, s)
+			if len(candidate) > 1 {
+				if probe, err := json.Marshal(candidate); err == nil && len(probe) > maxBatchBytes-1024 {
+					flushBatch(curBatch)
+					curBatch = []contractv2.MeterSampleV2{s}
+					seenCode = map[string]bool{s.MeterCode: true}
+					continue
+				}
+			}
+			curBatch = candidate
+			seenCode[s.MeterCode] = true
 		}
-		if err := a.reliable.CommitFactsAndCursor(ctx, item.StreamKey, res.SourceEpoch, "", "", []OutboxItem{item}); err != nil {
-			a.outboxFull.Store(true)
-			a.logger.Warn("reliable meter commit paused", "event", "reliable_commit_error", "err", err.Error())
-		}
+		flushBatch(curBatch)
 	}
 
 	collectEvents := func() {
@@ -474,7 +568,7 @@ func (a *Agent) runReliableCollector(ctx context.Context) {
 			return
 		}
 		streamKey := "event:" + *a.cfg.SourceNamespace
-		_, cursor, err := a.reliable.GetCursor(ctx, streamKey)
+		savedEpoch, cursor, err := a.reliable.GetCursor(ctx, streamKey)
 		if err != nil {
 			return
 		}
@@ -484,7 +578,19 @@ func (a *Agent) runReliableCollector(ctx context.Context) {
 			a.logger.Warn("event source cursor expired (410); gap reported without skipping silently", "event", "cursor_gap", "cursor", cursor)
 			return
 		}
-		if err != nil || len(res.Events) == 0 {
+		if err != nil {
+			return
+		}
+		// R09: Detect sourceEpoch change explicitly rather than discarding savedEpoch!
+		if savedEpoch != "" && res.SourceEpoch != "" && res.SourceEpoch != savedEpoch {
+			a.cursorGapCnt.Add(1)
+			a.logger.Warn("event sourceEpoch changed; re-reading from start of new epoch with explicit gap", "event", "source_epoch_changed", "oldEpoch", savedEpoch, "newEpoch", res.SourceEpoch)
+			res, err = a.adapter.ReadEvents(ctx, "")
+			if err != nil {
+				return
+			}
+		}
+		if len(res.Events) == 0 {
 			return
 		}
 		items := make([]OutboxItem, 0, len(res.Events))
@@ -500,7 +606,9 @@ func (a *Agent) runReliableCollector(ctx context.Context) {
 				return
 			}
 			env, raw, err := a.nextEnvelope(kind, ev)
-			if err != nil {
+			if err != nil || contractv2.CheckPacketSize(topic, raw) != nil {
+				a.oversizedDropCnt.Add(1)
+				a.logger.Warn("event exceeds V2 packet budget; gap recorded", "event", "event_oversized", "factId", ev.FactId)
 				return
 			}
 			items = append(items, OutboxItem{
@@ -538,7 +646,12 @@ func (a *Agent) runPublisher(ctx context.Context) {
 		if err != nil {
 			return "", nil, err
 		}
-		_, raw, err := a.nextEnvelope("LWT", contractv2.DeathPayload{Reason: "UNEXPECTED_DISCONNECT"})
+		// R06: Reserve the terminal sequence of a fresh connection generation block for this Will.
+		willSeq, err := a.beginConnectionFence()
+		if err != nil {
+			return "", nil, err
+		}
+		_, raw, err := a.buildEnvelope("LWT", willSeq, contractv2.DeathPayload{Reason: "UNEXPECTED_DISCONNECT"})
 		return topic, raw, err
 	}
 	onAck := func(ack contractv2.DataAckPayload) {
@@ -578,7 +691,7 @@ func (a *Agent) runPublisher(ctx context.Context) {
 		if sw == "" {
 			sw = "real-agent-v2"
 		}
-		_, raw, err := a.nextEnvelope("BIRTH", contractv2.BirthPayload{
+		_, raw, err := a.nextConnEnvelope("BIRTH", contractv2.BirthPayload{
 			EdgeHealth:       "OK",
 			ControllerHealth: ctrlH,
 			SensorHealth:     sensH,
@@ -625,7 +738,7 @@ func (a *Agent) runPublisher(ctx context.Context) {
 					depth = d
 				}
 			}
-			_, raw, err := a.nextEnvelope("HEARTBEAT", contractv2.HeartbeatPayload{
+			_, raw, err := a.nextConnEnvelope("HEARTBEAT", contractv2.HeartbeatPayload{
 				EdgeHealth:        "OK",
 				ControllerHealth:  ctrlH,
 				SensorHealth:      sensH,
@@ -685,12 +798,9 @@ func (a *Agent) runPublisher(ctx context.Context) {
 }
 
 func acquireExclusiveLock(lockPath string) (func(), error) {
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
+	if err := acquireStorePIDLock(lockPath); err != nil {
 		return nil, fmt.Errorf("dataDir is already locked by another real-agent instance (%s): %w", lockPath, err)
 	}
-	_, _ = fmt.Fprintf(f, "pid=%d\nstartedAt=%s\n", os.Getpid(), time.Now().UTC().Format(time.RFC3339))
-	_ = f.Close()
 	return func() {
 		_ = os.Remove(lockPath)
 	}, nil

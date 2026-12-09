@@ -55,8 +55,9 @@ type Config struct {
 	SourceNamespace     *string         `json:"sourceNamespace" yaml:"sourceNamespace"`
 	BindingRevision     int64           `json:"bindingRevision" yaml:"bindingRevision"`
 	ConfigRevision      int64           `json:"configRevision" yaml:"configRevision"`
-	AdapterKind         string          `json:"adapterKind" yaml:"adapterKind"` // http_v1_2
+	AdapterKind         string          `json:"adapterKind" yaml:"adapterKind"` // http_v1_2 (original V1.2) | http_v1_2_ext (extended reliable)
 	AdapterVersion      string          `json:"adapterVersion" yaml:"adapterVersion"`
+	StoreBackend        string          `json:"storeBackend,omitempty" yaml:"storeBackend,omitempty"` // "" (auto/none when !enableReliable) | sqlite | file
 	SourceBaseURL       *string         `json:"sourceBaseUrl" yaml:"sourceBaseUrl"`
 	AuthTokenEnv        string          `json:"authTokenEnv,omitempty" yaml:"authTokenEnv,omitempty"`
 	BrokerURL           *string         `json:"brokerUrl" yaml:"brokerUrl"`
@@ -143,8 +144,17 @@ func (c Config) Validate() error {
 	if c.BindingRevision < 1 || c.ConfigRevision < 1 {
 		return fmt.Errorf("%w: bindingRevision and configRevision must be >= 1", ErrInvalidConfig)
 	}
-	if c.AdapterKind != "http_v1_2" {
-		return fmt.Errorf("%w: unsupported adapterKind %q", ErrInvalidConfig, c.AdapterKind)
+	if c.AdapterKind != "http_v1_2" && c.AdapterKind != "http_v1_2_ext" {
+		return fmt.Errorf("%w: unsupported adapterKind %q (expected http_v1_2 or http_v1_2_ext)", ErrInvalidConfig, c.AdapterKind)
+	}
+	if c.AdapterKind == "http_v1_2" && c.EnableReliable {
+		return fmt.Errorf("%w: original http_v1_2 lacks sourceEpoch/factId/alarm-recovery fields and cannot enable formal reliable M2 ledger (use http_v1_2_ext after site extension)", ErrInvalidConfig)
+	}
+	if c.StoreBackend != "" && c.StoreBackend != "sqlite" && c.StoreBackend != "file" && c.StoreBackend != "none" {
+		return fmt.Errorf("%w: unsupported storeBackend %q (expected sqlite, file, or none)", ErrInvalidConfig, c.StoreBackend)
+	}
+	if c.EnableReliable && c.StoreBackend == "none" {
+		return fmt.Errorf("%w: enableReliable=true cannot use storeBackend=none", ErrInvalidConfig)
 	}
 	if strings.TrimSpace(c.AdapterVersion) == "" {
 		return fmt.Errorf("%w: adapterVersion required", ErrInvalidConfig)

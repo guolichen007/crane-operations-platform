@@ -22,6 +22,7 @@ var (
 	ErrCursorExpired    = errors.New("source event cursor expired (HTTP 410)")
 	ErrResponseTooLarge = errors.New("source HTTP response exceeds maxResponseBytes")
 	ErrSourceRead       = errors.New("source HTTP read failed")
+	ErrSchemaMismatch   = errors.New("source response schemaVersion or assetDeviceId mismatch")
 )
 
 type ObservationBatch struct {
@@ -61,12 +62,22 @@ type SourceAdapter interface {
 //   - GET /api/crane/v1/devices/{assetDeviceId}/meters
 //   - GET /api/crane/v1/devices/{assetDeviceId}/events?after={cursor}&limit=100
 //
+// R01 Explicit Schema Separation:
+//   - adapterKind="http_v1_2": Strict original V1.2 Word specification
+//     (L01: schemaVersion/assetDeviceId/sampledAt/values;
+//     L02: schemaVersion/assetDeviceId/samples[{pointCode,metric,value(number|null),quality}];
+//     L03: schemaVersion/assetDeviceId/events[{eventId,cursor,pointCode,kind,code,text,occurredAt}]).
+//   - adapterKind="http_v1_2_ext": Explicitly versioned extended V1.2+ contract with
+//     sourceEpoch/signals/meters/factId/sourceSeq/counterEpoch/businessDate/revision/finality.
+//
 // Security & correctness guarantees:
 //   - GET only; never writes to PLC/source;
-//   - redirects disabled (never follows redirects to unapproved targets);
+//   - redirects disabled;
 //   - bounded response body, bounded timeout, single in-flight guard per group;
-//   - HTTP 200 does not imply PLC success: each field is checked for quality, unit, and timeBasis;
-//   - never fabricates 0 for missing signals or fabricates observedAt when timeBasis is UNKNOWN.
+//   - strict single-JSON decoding: rejects duplicate keys, unknown fields, trailing tokens,
+//     wrong schemaVersion, and wrong assetDeviceId;
+//   - never fabricates 0 for missing signals or fabricates observedAt when timeBasis is UNKNOWN;
+//   - original V1.2 kind="EVENT" is NEVER coerced into alarm CLEARED.
 type HTTPV12Adapter struct {
 	cfg      Config
 	client   *http.Client
@@ -94,6 +105,83 @@ func NewHTTPV12Adapter(cfg Config, transport http.RoundTripper, nowFn func() tim
 		nowFn:    nowFn,
 		baseTrim: strings.TrimRight(*cfg.SourceBaseURL, "/"),
 	}
+}
+
+// checkNoDuplicateKeys walks a single JSON document and rejects duplicate object keys at any depth,
+// as well as any trailing tokens after the root value.
+func checkNoDuplicateKeys(body []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if err := walkJSONValue(dec); err != nil {
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return fmt.Errorf("%w: trailing tokens after JSON document", ErrSourceRead)
+	}
+	return nil
+}
+
+func walkJSONValue(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("%w: invalid JSON: %v", ErrSourceRead, err)
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := map[string]struct{}{}
+		for dec.More() {
+			kTok, err := dec.Token()
+			if err != nil {
+				return fmt.Errorf("%w: invalid JSON key: %v", ErrSourceRead, err)
+			}
+			key, ok := kTok.(string)
+			if !ok {
+				return fmt.Errorf("%w: non-string JSON key", ErrSourceRead)
+			}
+			if _, dup := seen[key]; dup {
+				return fmt.Errorf("%w: duplicate JSON key %q", ErrSourceRead, key)
+			}
+			seen[key] = struct{}{}
+			if err := walkJSONValue(dec); err != nil {
+				return err
+			}
+		}
+		if _, err := dec.Token(); err != nil {
+			return fmt.Errorf("%w: unterminated JSON object: %v", ErrSourceRead, err)
+		}
+	case '[':
+		for dec.More() {
+			if err := walkJSONValue(dec); err != nil {
+				return err
+			}
+		}
+		if _, err := dec.Token(); err != nil {
+			return fmt.Errorf("%w: unterminated JSON array: %v", ErrSourceRead, err)
+		}
+	}
+	return nil
+}
+
+func decodeStrictSingleJSON(body []byte, out any) error {
+	if err := checkNoDuplicateKeys(body); err != nil {
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(out); err != nil {
+		return fmt.Errorf("%w: invalid JSON: %v", ErrSourceRead, err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return fmt.Errorf("%w: trailing tokens after JSON document", ErrSourceRead)
+	}
+	return nil
 }
 
 func (a *HTTPV12Adapter) getJSON(ctx context.Context, fullURL string, out any) (int, error) {
@@ -127,15 +215,93 @@ func (a *HTTPV12Adapter) getJSON(ctx context.Context, fullURL string, out any) (
 	if int64(len(body)) > a.cfg.MaxResponseBytes {
 		return resp.StatusCode, ErrResponseTooLarge
 	}
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	if err := dec.Decode(out); err != nil {
-		return resp.StatusCode, fmt.Errorf("%w: invalid JSON: %v", ErrSourceRead, err)
+	if err := decodeStrictSingleJSON(body, out); err != nil {
+		return resp.StatusCode, err
 	}
 	return resp.StatusCode, nil
 }
 
-type v12SnapshotField struct {
+func validateSchemaVersion(raw any, allowed ...string) error {
+	var s string
+	switch v := raw.(type) {
+	case string:
+		s = strings.TrimSpace(v)
+	case json.Number:
+		s = strings.TrimSpace(v.String())
+	case float64:
+		s = strings.TrimSpace(fmt.Sprintf("%g", v))
+	default:
+		return fmt.Errorf("%w: missing or non-scalar schemaVersion", ErrSchemaMismatch)
+	}
+	for _, want := range allowed {
+		if s == want {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: unsupported schemaVersion %q", ErrSchemaMismatch, s)
+}
+
+func validateAssetID(got, expected string) error {
+	if strings.TrimSpace(got) == "" || got != expected {
+		return fmt.Errorf("%w: response assetDeviceId %q does not match configured %q", ErrSchemaMismatch, got, expected)
+	}
+	return nil
+}
+
+// =========================================================================
+// Original V1.2 Word Schema (L01 snapshot, L02 meters, L03 events)
+// =========================================================================
+
+type v12OrigSnapshotResponse struct {
+	SchemaVersion    any            `json:"schemaVersion"`
+	AssetDeviceID    string         `json:"assetDeviceId"`
+	SampledAt        *string        `json:"sampledAt"`
+	ControllerHealth string         `json:"controllerHealth,omitempty"`
+	SensorHealth     string         `json:"sensorHealth,omitempty"`
+	Quality          string         `json:"quality,omitempty"`
+	Values           map[string]any `json:"values"`
+}
+
+type v12OrigMeterSample struct {
+	PointCode string  `json:"pointCode"`
+	Metric    string  `json:"metric"`
+	Value     any     `json:"value"` // number | null
+	Quality   string  `json:"quality"`
+	Unit      string  `json:"unit,omitempty"`
+	SampledAt *string `json:"sampledAt,omitempty"`
+}
+
+type v12OrigMetersResponse struct {
+	SchemaVersion any                  `json:"schemaVersion"`
+	AssetDeviceID string               `json:"assetDeviceId"`
+	SampledAt     *string              `json:"sampledAt,omitempty"`
+	Samples       []v12OrigMeterSample `json:"samples"`
+}
+
+type v12OrigEventItem struct {
+	EventID    string  `json:"eventId"`
+	Cursor     string  `json:"cursor"`
+	PointCode  string  `json:"pointCode"`
+	Kind       string  `json:"kind"` // ALARM | FAULT | EVENT | CLEARED
+	Severity   string  `json:"severity,omitempty"`
+	Code       string  `json:"code"`
+	Text       string  `json:"text"`
+	OccurredAt *string `json:"occurredAt"`
+}
+
+type v12OrigEventsResponse struct {
+	SchemaVersion any                `json:"schemaVersion"`
+	AssetDeviceID string             `json:"assetDeviceId"`
+	NextCursor    string             `json:"nextCursor"`
+	HasMore       bool               `json:"hasMore"`
+	Events        []v12OrigEventItem `json:"events"`
+}
+
+// =========================================================================
+// Extended V1.2+ Schema (http_v1_2_ext)
+// =========================================================================
+
+type v12ExtSnapshotField struct {
 	Value      any     `json:"value"`
 	Unit       *string `json:"unit"`
 	Quality    string  `json:"quality"`
@@ -144,14 +310,64 @@ type v12SnapshotField struct {
 	TimeBasis  string  `json:"timeBasis"`
 }
 
-type v12SnapshotResponse struct {
-	DeviceID         string                      `json:"deviceId"`
-	SourceEpoch      string                      `json:"sourceEpoch"`
-	SampledAt        *string                     `json:"sampledAt"`
-	SampledAtIsFresh bool                        `json:"sampledAtVerified"`
-	ControllerHealth string                      `json:"controllerHealth"`
-	SensorHealth     string                      `json:"sensorHealth"`
-	Signals          map[string]v12SnapshotField `json:"signals"`
+type v12ExtSnapshotResponse struct {
+	SchemaVersion    any                            `json:"schemaVersion,omitempty"`
+	AssetDeviceID    string                         `json:"assetDeviceId,omitempty"`
+	DeviceID         string                         `json:"deviceId,omitempty"`
+	SourceEpoch      string                         `json:"sourceEpoch"`
+	SampledAt        *string                        `json:"sampledAt"`
+	SampledAtIsFresh bool                           `json:"sampledAtVerified"`
+	ControllerHealth string                         `json:"controllerHealth"`
+	SensorHealth     string                         `json:"sensorHealth"`
+	Signals          map[string]v12ExtSnapshotField `json:"signals"`
+}
+
+type v12ExtMeterItem struct {
+	MeterCode    string  `json:"meterCode"`
+	PointCode    string  `json:"pointCode"`
+	Metric       string  `json:"metric"`
+	FactID       string  `json:"factId"`
+	SourceSeq    *string `json:"sourceSeq"`
+	CounterEpoch *string `json:"counterEpoch"`
+	ObservedAt   *string `json:"observedAt"`
+	TimeBasis    string  `json:"timeBasis"`
+	Unit         string  `json:"unit"`
+	Quality      string  `json:"quality"`
+	Value        *string `json:"value"`
+	BusinessDate *string `json:"businessDate"`
+	Revision     *int64  `json:"revision"`
+	Finality     *string `json:"finality"`
+}
+
+type v12ExtMetersResponse struct {
+	SchemaVersion any               `json:"schemaVersion,omitempty"`
+	AssetDeviceID string            `json:"assetDeviceId,omitempty"`
+	DeviceID      string            `json:"deviceId,omitempty"`
+	SourceEpoch   string            `json:"sourceEpoch"`
+	Meters        []v12ExtMeterItem `json:"meters"`
+}
+
+type v12ExtEventItem struct {
+	FactID       string  `json:"factId"`
+	SourceSeq    *string `json:"sourceSeq"`
+	OccurredAt   *string `json:"occurredAt"`
+	TimeBasis    string  `json:"timeBasis"`
+	ConditionKey string  `json:"conditionKey"`
+	InstanceID   string  `json:"instanceId"`
+	EventType    string  `json:"eventType"`
+	Severity     string  `json:"severity"`
+	Code         string  `json:"code"`
+	Text         string  `json:"text"`
+}
+
+type v12ExtEventsResponse struct {
+	SchemaVersion any               `json:"schemaVersion,omitempty"`
+	AssetDeviceID string            `json:"assetDeviceId,omitempty"`
+	DeviceID      string            `json:"deviceId,omitempty"`
+	SourceEpoch   string            `json:"sourceEpoch"`
+	NextCursor    string            `json:"nextCursor"`
+	HasMore       bool              `json:"hasMore"`
+	Events        []v12ExtEventItem `json:"events"`
 }
 
 func (a *HTTPV12Adapter) ReadSnapshot(ctx context.Context) (ObservationBatch, error) {
@@ -161,8 +377,113 @@ func (a *HTTPV12Adapter) ReadSnapshot(ctx context.Context) (ObservationBatch, er
 	defer a.snapMu.Unlock()
 
 	endpoint := fmt.Sprintf("%s/api/crane/v1/devices/%s/snapshot", a.baseTrim, url.PathEscape(*a.cfg.AssetDeviceID))
-	var resp v12SnapshotResponse
+	if a.cfg.AdapterKind == "http_v1_2" {
+		return a.readOrigSnapshot(ctx, endpoint)
+	}
+	return a.readExtSnapshot(ctx, endpoint)
+}
+
+func (a *HTTPV12Adapter) readOrigSnapshot(ctx context.Context, endpoint string) (ObservationBatch, error) {
+	var resp v12OrigSnapshotResponse
 	if _, err := a.getJSON(ctx, endpoint, &resp); err != nil {
+		return ObservationBatch{}, err
+	}
+	if err := validateSchemaVersion(resp.SchemaVersion, "1.2", "1", "v1.2"); err != nil {
+		return ObservationBatch{}, err
+	}
+	if err := validateAssetID(resp.AssetDeviceID, *a.cfg.AssetDeviceID); err != nil {
+		return ObservationBatch{}, err
+	}
+	if resp.Values == nil {
+		return ObservationBatch{}, fmt.Errorf("%w: original V1.2 snapshot missing values object", ErrSchemaMismatch)
+	}
+	now := a.nowFn().UTC()
+	var sampledAt *time.Time
+	timeBasis := "UNKNOWN"
+	if resp.SampledAt != nil && strings.TrimSpace(*resp.SampledAt) != "" {
+		parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(*resp.SampledAt))
+		if err != nil {
+			return ObservationBatch{}, fmt.Errorf("%w: invalid sampledAt %q", ErrSourceRead, *resp.SampledAt)
+		}
+		t := parsed.UTC()
+		sampledAt = &t
+		timeBasis = "SOURCE_TIME"
+	}
+	// Original V1.2 L01 does not prove per-field verified freshness unless quality is explicitly GOOD.
+	defaultQuality := "UNCERTAIN"
+	if strings.TrimSpace(resp.Quality) != "" {
+		defaultQuality = normalizeQuality(resp.Quality)
+	}
+
+	obs := make([]contractv2.Observation, 0, len(a.cfg.Signals))
+	for _, mapping := range a.cfg.Signals {
+		rawVal, present := resp.Values[mapping.SourceField]
+		if !present || rawVal == nil {
+			obs = append(obs, contractv2.Observation{
+				SignalCode: mapping.SignalCode,
+				ValueKind:  mapping.ValueKind,
+				Quality:    "MISSING",
+				ObservedAt: nil,
+				SourceTime: nil,
+				TimeBasis:  "UNKNOWN",
+			})
+			continue
+		}
+		field := v12ExtSnapshotField{
+			Value:     rawVal,
+			Quality:   defaultQuality,
+			TimeBasis: timeBasis,
+		}
+		if mapping.ExpectedUnit != "" {
+			u := mapping.ExpectedUnit
+			field.Unit = &u
+		}
+		// Allow structured value object {value, unit, quality, sampledAt} if a site includes per-field metadata in V1.2 values.
+		if obj, isObj := rawVal.(map[string]any); isObj {
+			field.Value = obj["value"]
+			if u, ok := obj["unit"].(string); ok && strings.TrimSpace(u) != "" {
+				ut := strings.TrimSpace(u)
+				field.Unit = &ut
+			}
+			if q, ok := obj["quality"].(string); ok && strings.TrimSpace(q) != "" {
+				field.Quality = q
+			}
+			if ts, ok := obj["sampledAt"].(string); ok && strings.TrimSpace(ts) != "" {
+				field.ObservedAt = &ts
+				field.TimeBasis = "SOURCE_TIME"
+			}
+		}
+		if field.ObservedAt == nil && sampledAt != nil {
+			s := sampledAt.Format(time.RFC3339Nano)
+			field.ObservedAt = &s
+		}
+		obs = append(obs, normalizeObservation(mapping, field, sampledAt, now, a.cfg.FutureSkewTolerance()))
+	}
+	return ObservationBatch{
+		SourceNamespace:  *a.cfg.SourceNamespace,
+		SourceEpoch:      "v1_2_unversioned",
+		ReadAt:           now,
+		ControllerHealth: normalizeHealth(resp.ControllerHealth),
+		SensorHealth:     normalizeHealth(resp.SensorHealth),
+		Observations:     obs,
+	}, nil
+}
+
+func (a *HTTPV12Adapter) readExtSnapshot(ctx context.Context, endpoint string) (ObservationBatch, error) {
+	var resp v12ExtSnapshotResponse
+	if _, err := a.getJSON(ctx, endpoint, &resp); err != nil {
+		return ObservationBatch{}, err
+	}
+	if resp.SchemaVersion != nil {
+		if err := validateSchemaVersion(resp.SchemaVersion, "1.2-ext", "2", "1.2"); err != nil {
+			return ObservationBatch{}, err
+		}
+	}
+	gotID := resp.AssetDeviceID
+	if gotID == "" {
+		gotID = resp.DeviceID
+	}
+	if err := validateAssetID(gotID, *a.cfg.AssetDeviceID); err != nil {
 		return ObservationBatch{}, err
 	}
 	now := a.nowFn().UTC()
@@ -182,7 +503,6 @@ func (a *HTTPV12Adapter) ReadSnapshot(ctx context.Context) (ObservationBatch, er
 	for _, mapping := range a.cfg.Signals {
 		raw, present := resp.Signals[mapping.SourceField]
 		if !present {
-			// Configured signal absent from source response -> explicit MISSING (never 0!).
 			obs = append(obs, contractv2.Observation{
 				SignalCode: mapping.SignalCode,
 				ValueKind:  mapping.ValueKind,
@@ -193,8 +513,7 @@ func (a *HTTPV12Adapter) ReadSnapshot(ctx context.Context) (ObservationBatch, er
 			})
 			continue
 		}
-		o := normalizeObservation(mapping, raw, fallbackObserved, now, a.cfg.FutureSkewTolerance())
-		obs = append(obs, o)
+		obs = append(obs, normalizeObservation(mapping, raw, fallbackObserved, now, a.cfg.FutureSkewTolerance()))
 	}
 	return ObservationBatch{
 		SourceNamespace:  *a.cfg.SourceNamespace,
@@ -206,7 +525,7 @@ func (a *HTTPV12Adapter) ReadSnapshot(ctx context.Context) (ObservationBatch, er
 	}, nil
 }
 
-func normalizeObservation(m SignalMapping, raw v12SnapshotField, fallbackObserved *time.Time, now time.Time, skew time.Duration) contractv2.Observation {
+func normalizeObservation(m SignalMapping, raw v12ExtSnapshotField, fallbackObserved *time.Time, now time.Time, skew time.Duration) contractv2.Observation {
 	o := contractv2.Observation{
 		SignalCode: m.SignalCode,
 		ValueKind:  m.ValueKind,
@@ -236,20 +555,17 @@ func normalizeObservation(m SignalMapping, raw v12SnapshotField, fallbackObserve
 		o.ObservedAt = &t
 	}
 
-	// Never fabricate observedAt if timeBasis is UNKNOWN.
 	if o.TimeBasis == "UNKNOWN" {
 		o.ObservedAt = nil
 	}
 	if o.ObservedAt == nil {
 		o.TimeBasis = "UNKNOWN"
 	} else if o.ObservedAt.After(now.Add(skew)) {
-		// Future timestamp beyond tolerance -> mark UNCERTAIN.
 		if o.Quality == "GOOD" {
 			o.Quality = "UNCERTAIN"
 		}
 	}
 
-	// Unit mismatch check: if expectedUnit is configured and source reports a different unit -> BAD.
 	if m.ExpectedUnit != "" && o.Unit != nil && *o.Unit != m.ExpectedUnit {
 		o.Quality = "BAD"
 	}
@@ -287,33 +603,9 @@ func normalizeObservation(m SignalMapping, raw v12SnapshotField, fallbackObserve
 		}
 	}
 	if o.Quality == "GOOD" && o.TimeBasis == "UNKNOWN" {
-		// V2 contract: GOOD observation with known value but no freshness evidence cannot claim verified GOOD.
 		o.Quality = "UNCERTAIN"
 	}
 	return o
-}
-
-type v12MeterItem struct {
-	MeterCode    string  `json:"meterCode"`
-	PointCode    string  `json:"pointCode"`
-	Metric       string  `json:"metric"`
-	FactID       string  `json:"factId"`
-	SourceSeq    *string `json:"sourceSeq"`
-	CounterEpoch *string `json:"counterEpoch"`
-	ObservedAt   *string `json:"observedAt"`
-	TimeBasis    string  `json:"timeBasis"`
-	Unit         string  `json:"unit"`
-	Quality      string  `json:"quality"`
-	Value        *string `json:"value"`
-	BusinessDate *string `json:"businessDate"`
-	Revision     *int64  `json:"revision"`
-	Finality     *string `json:"finality"`
-}
-
-type v12MetersResponse struct {
-	DeviceID    string         `json:"deviceId"`
-	SourceEpoch string         `json:"sourceEpoch"`
-	Meters      []v12MeterItem `json:"meters"`
 }
 
 func (a *HTTPV12Adapter) ReadMeters(ctx context.Context) (MeterReadResult, error) {
@@ -323,8 +615,126 @@ func (a *HTTPV12Adapter) ReadMeters(ctx context.Context) (MeterReadResult, error
 	defer a.meterMu.Unlock()
 
 	endpoint := fmt.Sprintf("%s/api/crane/v1/devices/%s/meters", a.baseTrim, url.PathEscape(*a.cfg.AssetDeviceID))
-	var resp v12MetersResponse
+	if a.cfg.AdapterKind == "http_v1_2" {
+		return a.readOrigMeters(ctx, endpoint)
+	}
+	return a.readExtMeters(ctx, endpoint)
+}
+
+func (a *HTTPV12Adapter) readOrigMeters(ctx context.Context, endpoint string) (MeterReadResult, error) {
+	var resp v12OrigMetersResponse
 	if _, err := a.getJSON(ctx, endpoint, &resp); err != nil {
+		return MeterReadResult{}, err
+	}
+	if err := validateSchemaVersion(resp.SchemaVersion, "1.2", "1", "v1.2"); err != nil {
+		return MeterReadResult{}, err
+	}
+	if err := validateAssetID(resp.AssetDeviceID, *a.cfg.AssetDeviceID); err != nil {
+		return MeterReadResult{}, err
+	}
+	now := a.nowFn().UTC()
+	var topTS *time.Time
+	if resp.SampledAt != nil && strings.TrimSpace(*resp.SampledAt) != "" {
+		parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(*resp.SampledAt))
+		if err != nil {
+			return MeterReadResult{}, fmt.Errorf("%w: invalid sampledAt", ErrSourceRead)
+		}
+		t := parsed.UTC()
+		topTS = &t
+	}
+	allowed := map[string]MeterMapping{}
+	for _, m := range a.cfg.Meters {
+		allowed[m.MeterCode] = m
+	}
+	samples := make([]contractv2.MeterSampleV2, 0, len(resp.Samples))
+	for _, item := range resp.Samples {
+		meterCode := item.PointCode + "." + item.Metric
+		unit := strings.TrimSpace(item.Unit)
+		q := normalizeQuality(item.Quality)
+		if len(allowed) > 0 {
+			cfgMap, ok := allowed[meterCode]
+			if !ok {
+				continue
+			}
+			if unit == "" {
+				unit = cfgMap.ExpectedUnit
+			} else if cfgMap.ExpectedUnit != "" && unit != cfgMap.ExpectedUnit {
+				q = "BAD"
+			}
+		}
+		var obsAt *time.Time
+		tb := "UNKNOWN"
+		if item.SampledAt != nil && strings.TrimSpace(*item.SampledAt) != "" {
+			if parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(*item.SampledAt)); err == nil {
+				t := parsed.UTC()
+				obsAt = &t
+				tb = "SOURCE_TIME"
+			}
+		} else if topTS != nil {
+			t := *topTS
+			obsAt = &t
+			tb = "SOURCE_TIME"
+		}
+		var valStr *string
+		if item.Value == nil || q == "MISSING" {
+			q = "MISSING"
+		} else {
+			switch v := item.Value.(type) {
+			case json.Number:
+				s := strings.TrimSpace(v.String())
+				if _, ok := parseFiniteNumber(v); !ok {
+					q = "BAD"
+				} else {
+					valStr = &s
+				}
+			case string:
+				s := strings.TrimSpace(v)
+				if s == "" {
+					q = "MISSING"
+				} else {
+					valStr = &s
+				}
+			default:
+				q = "BAD"
+			}
+		}
+		// Original V1.2 has no stable factId or counterEpoch — leave FactId empty so formal
+		// reliable ingestion refuses it rather than fabricating a fake ledger fact.
+		samples = append(samples, contractv2.MeterSampleV2{
+			MeterCode:  meterCode,
+			PointCode:  item.PointCode,
+			Metric:     item.Metric,
+			FactId:     "",
+			ObservedAt: obsAt,
+			TimeBasis:  tb,
+			Unit:       unit,
+			Quality:    q,
+			Value:      valStr,
+		})
+	}
+	return MeterReadResult{
+		SourceNamespace: *a.cfg.SourceNamespace,
+		SourceEpoch:     "v1_2_unversioned",
+		ReadAt:          now,
+		Samples:         samples,
+	}, nil
+}
+
+func (a *HTTPV12Adapter) readExtMeters(ctx context.Context, endpoint string) (MeterReadResult, error) {
+	var resp v12ExtMetersResponse
+	if _, err := a.getJSON(ctx, endpoint, &resp); err != nil {
+		return MeterReadResult{}, err
+	}
+	if resp.SchemaVersion != nil {
+		if err := validateSchemaVersion(resp.SchemaVersion, "1.2-ext", "2", "1.2"); err != nil {
+			return MeterReadResult{}, err
+		}
+	}
+	gotID := resp.AssetDeviceID
+	if gotID == "" {
+		gotID = resp.DeviceID
+	}
+	if err := validateAssetID(gotID, *a.cfg.AssetDeviceID); err != nil {
 		return MeterReadResult{}, err
 	}
 	now := a.nowFn().UTC()
@@ -344,7 +754,6 @@ func (a *HTTPV12Adapter) ReadMeters(ctx context.Context) (MeterReadResult, error
 				continue
 			}
 			if cfgMap.ExpectedUnit != "" && item.Unit != cfgMap.ExpectedUnit {
-				// Unit mismatch -> downgrade to BAD rather than silently converting.
 				item.Quality = "BAD"
 			}
 		}
@@ -390,27 +799,6 @@ func (a *HTTPV12Adapter) ReadMeters(ctx context.Context) (MeterReadResult, error
 	}, nil
 }
 
-type v12EventItem struct {
-	FactID       string  `json:"factId"`
-	SourceSeq    *string `json:"sourceSeq"`
-	OccurredAt   *string `json:"occurredAt"`
-	TimeBasis    string  `json:"timeBasis"`
-	ConditionKey string  `json:"conditionKey"`
-	InstanceID   string  `json:"instanceId"`
-	EventType    string  `json:"eventType"`
-	Severity     string  `json:"severity"`
-	Code         string  `json:"code"`
-	Text         string  `json:"text"`
-}
-
-type v12EventsResponse struct {
-	DeviceID    string         `json:"deviceId"`
-	SourceEpoch string         `json:"sourceEpoch"`
-	NextCursor  string         `json:"nextCursor"`
-	HasMore     bool           `json:"hasMore"`
-	Events      []v12EventItem `json:"events"`
-}
-
 func (a *HTTPV12Adapter) ReadEvents(ctx context.Context, cursor string) (EventReadResult, error) {
 	if !a.eventMu.TryLock() {
 		return EventReadResult{}, errors.New("event read already in flight")
@@ -419,8 +807,102 @@ func (a *HTTPV12Adapter) ReadEvents(ctx context.Context, cursor string) (EventRe
 
 	endpoint := fmt.Sprintf("%s/api/crane/v1/devices/%s/events?after=%s&limit=100",
 		a.baseTrim, url.PathEscape(*a.cfg.AssetDeviceID), url.QueryEscape(cursor))
-	var resp v12EventsResponse
+	if a.cfg.AdapterKind == "http_v1_2" {
+		return a.readOrigEvents(ctx, endpoint)
+	}
+	return a.readExtEvents(ctx, endpoint)
+}
+
+func (a *HTTPV12Adapter) readOrigEvents(ctx context.Context, endpoint string) (EventReadResult, error) {
+	var resp v12OrigEventsResponse
 	if _, err := a.getJSON(ctx, endpoint, &resp); err != nil {
+		return EventReadResult{}, err
+	}
+	if err := validateSchemaVersion(resp.SchemaVersion, "1.2", "1", "v1.2"); err != nil {
+		return EventReadResult{}, err
+	}
+	if err := validateAssetID(resp.AssetDeviceID, *a.cfg.AssetDeviceID); err != nil {
+		return EventReadResult{}, err
+	}
+	now := a.nowFn().UTC()
+	events := make([]contractv2.AlarmEventPayload, 0, len(resp.Events))
+	for _, ev := range resp.Events {
+		kind := strings.ToUpper(strings.TrimSpace(ev.Kind))
+		// Original V1.2 kind="EVENT" is an informational event and MUST NEVER be coerced into alarm CLEARED!
+		var evType string
+		switch kind {
+		case "ALARM", "FAULT", "OCCURRED":
+			evType = "OCCURRED"
+		case "CLEARED", "RECOVERED":
+			evType = "CLEARED"
+		case "EVENT":
+			// Non-alarm event: skip from alarm-instance clearing/opening so it never falsely clears a fault.
+			continue
+		default:
+			continue
+		}
+		var occ *time.Time
+		tb := "UNKNOWN"
+		if ev.OccurredAt != nil && strings.TrimSpace(*ev.OccurredAt) != "" {
+			if parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(*ev.OccurredAt)); err == nil {
+				t := parsed.UTC()
+				occ = &t
+				tb = "SOURCE_TIME"
+			}
+		}
+		sev := strings.ToUpper(strings.TrimSpace(ev.Severity))
+		if sev != "INFO" && sev != "WARNING" && sev != "CRITICAL" {
+			sev = "WARNING"
+		}
+		condKey := ev.PointCode + "." + ev.Code
+		if ev.PointCode == "" {
+			condKey = ev.Code
+		}
+		var seqPtr *string
+		if strings.TrimSpace(ev.Cursor) != "" {
+			c := strings.TrimSpace(ev.Cursor)
+			seqPtr = &c
+		}
+		events = append(events, contractv2.AlarmEventPayload{
+			SourceNamespace: *a.cfg.SourceNamespace,
+			SourceEpoch:     "v1_2_unversioned",
+			FactId:          ev.EventID,
+			SourceSeq:       seqPtr,
+			OccurredAt:      occ,
+			TimeBasis:       tb,
+			ConditionKey:    condKey,
+			InstanceId:      ev.EventID,
+			EventType:       evType,
+			Severity:        sev,
+			Code:            ev.Code,
+			Text:            ev.Text,
+		})
+	}
+	return EventReadResult{
+		SourceNamespace: *a.cfg.SourceNamespace,
+		SourceEpoch:     "v1_2_unversioned",
+		ReadAt:          now,
+		Events:          events,
+		NextCursor:      resp.NextCursor,
+		HasMore:         resp.HasMore,
+	}, nil
+}
+
+func (a *HTTPV12Adapter) readExtEvents(ctx context.Context, endpoint string) (EventReadResult, error) {
+	var resp v12ExtEventsResponse
+	if _, err := a.getJSON(ctx, endpoint, &resp); err != nil {
+		return EventReadResult{}, err
+	}
+	if resp.SchemaVersion != nil {
+		if err := validateSchemaVersion(resp.SchemaVersion, "1.2-ext", "2", "1.2"); err != nil {
+			return EventReadResult{}, err
+		}
+	}
+	gotID := resp.AssetDeviceID
+	if gotID == "" {
+		gotID = resp.DeviceID
+	}
+	if err := validateAssetID(gotID, *a.cfg.AssetDeviceID); err != nil {
 		return EventReadResult{}, err
 	}
 	now := a.nowFn().UTC()

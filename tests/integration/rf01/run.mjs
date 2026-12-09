@@ -4,8 +4,17 @@
 // everything down cleanly. Never touches production databases, production certs, or dev compose.
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+
+async function freePort() {
+  const srv = createServer();
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const p = srv.address().port;
+  await new Promise((r) => srv.close(r));
+  return p;
+}
 
 const win = process.platform === 'win32';
 const go = existsSync('tools/.cache/go/bin/go.exe') ? resolve('tools/.cache/go/bin/go.exe') : 'go';
@@ -28,8 +37,8 @@ function run(cmd, args, extraEnv = {}) {
 const workDir = mkdtempSync(join(tmpdir(), 'rf01-iso-'));
 const pgName = 'rf01-fullstack-pg';
 const mqName = 'rf01-fullstack-mq';
-const pgPort = 15433;
-const mqPort = 18883;
+const pgPort = Number(process.env.RF01_PG_PORT) || (await freePort());
+const mqPort = Number(process.env.RF01_MQ_PORT) || (await freePort());
 // Target Mosquitto image aligned with deploy/compose/docker-compose.prod.yml:69.
 const mosquittoImage = process.env.RF01_MOSQUITTO_IMAGE || 'eclipse-mosquitto:2.0.23@sha256:6a332cc7a8dbe011cbc076180cbb76b37c6f0f55809682ea08e7980ef0112ad9';
 
@@ -57,21 +66,24 @@ try {
   ]);
 
   // Wait for PG readiness and verify durability settings (fsync=on, synchronous_commit=on)
-  for (let i = 0; i < 40; i++) {
-    const r = spawnSync(docker, ['exec', pgName, 'pg_isready', '-U', 'crane_iso', '-d', 'crane_iso'], { stdio: 'ignore' });
-    if (r.status === 0) break;
+  let pgDurOut = '';
+  for (let i = 0; i < 60; i++) {
+    const r = spawnSync(docker, ['exec', pgName, 'psql', '-U', 'crane_iso', '-d', 'crane_iso', '-At', '-c', 'SHOW fsync; SHOW synchronous_commit;'], { encoding: 'utf8' });
+    if (r.status === 0 && r.stdout.trim()) {
+      pgDurOut = r.stdout.trim().replace(/\r?\n/g, ',');
+      break;
+    }
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
   }
-  const pgDur = spawnSync(docker, ['exec', pgName, 'psql', '-U', 'crane_iso', '-d', 'crane_iso', '-At', '-c', 'SHOW fsync; SHOW synchronous_commit;'], { encoding: 'utf8' });
   console.log('RF01_MOSQUITTO_IMAGE=' + mosquittoImage);
-  console.log('RF01_PG_DURABILITY=' + pgDur.stdout.trim().replace(/\r?\n/g, ','));
-  if (pgDur.stdout.trim().replace(/\r?\n/g, ',') !== 'on,on') {
-    throw new Error('PostgreSQL durability settings not on,on: ' + pgDur.stdout);
+  console.log('RF01_PG_DURABILITY=' + pgDurOut);
+  if (pgDurOut !== 'on,on') {
+    throw new Error('PostgreSQL durability settings not on,on: ' + pgDurOut);
   }
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 800);
 
-  // 3. Execute real-stack Go integration suite
-  run(go, ['test', '-v', '-count=1', '-timeout=180s', './services/cloud-api/internal/app', '-run', 'TestT03|TestT06|TestT13|TestG02|TestG03'], {
+  // 3. Execute real-stack Go integration suite (including R-F03 real compiled binaries + app.startRuntime)
+  run(go, ['test', '-v', '-count=1', '-timeout=300s', './services/cloud-api/internal/app', '-run', 'TestT03|TestT06|TestT13|TestG02|TestG03|TestRF03'], {
     RF01_BROKER_URL: `tls://127.0.0.1:${mqPort}`,
     RF01_CERTS_DIR: join(workDir, 'certs'),
     RF01_ROGUE_DIR: join(workDir, 'rogue'),

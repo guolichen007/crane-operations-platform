@@ -61,7 +61,22 @@ func errorClass(err error) string {
 
 var ErrMessageExpired = errors.New("message expired before publish")
 
+// MQTTMessageMeta carries MQTT 5 delivery metadata (R06: retained flag so retained BIRTH is never
+// mistaken for fresh liveness proof).
+type MQTTMessageMeta struct {
+	Topic     string
+	Payload   []byte
+	Remaining time.Duration
+	Retained  bool
+}
+
 func Connect(ctx context.Context, c Config, id string, subscriptions []string, will func() contract.Envelope, receive func(string, []byte, time.Duration) error, up func(), down func()) (*Broker, error) {
+	return ConnectWithMeta(ctx, c, id, subscriptions, will, func(m MQTTMessageMeta) error {
+		return receive(m.Topic, m.Payload, m.Remaining)
+	}, up, down)
+}
+
+func ConnectWithMeta(ctx context.Context, c Config, id string, subscriptions []string, will func() contract.Envelope, receive func(MQTTMessageMeta) error, up func(), down func()) (*Broker, error) {
 	u, e := url.Parse(c.MQTTURL)
 	if e != nil || u.Scheme != "tls" {
 		return nil, fmt.Errorf("MQTT requires tls URL")
@@ -80,7 +95,12 @@ func Connect(ctx context.Context, c Config, id string, subscriptions []string, w
 		if p.Packet.Properties != nil && p.Packet.Properties.MessageExpiry != nil {
 			remaining = time.Duration(*p.Packet.Properties.MessageExpiry) * time.Second
 		}
-		err := receive(p.Packet.Topic, p.Packet.Payload, remaining)
+		err := receive(MQTTMessageMeta{
+			Topic:     p.Packet.Topic,
+			Payload:   p.Packet.Payload,
+			Remaining: remaining,
+			Retained:  p.Packet.Retain,
+		})
 		if err == nil {
 			err = p.Client.Ack(p.Packet)
 		}

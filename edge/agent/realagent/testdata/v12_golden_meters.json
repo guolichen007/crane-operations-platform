@@ -1,0 +1,19 @@
+{
+  "schemaVersion": "1.2",
+  "assetDeviceId": "ASSET-GOLD-001",
+  "sampledAt": "2026-12-09T08:30:00Z",
+  "samples": [
+    {
+      "pointCode": "P001",
+      "metric": "cycles",
+      "value": 123456,
+      "quality": "GOOD"
+    },
+    {
+      "pointCode": "P002",
+      "metric": "hours",
+      "value": null,
+      "quality": "MISSING"
+    }
+  ]
+}

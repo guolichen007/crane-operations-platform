@@ -13,15 +13,18 @@ import (
 
 // CounterResetInput confirms that the counter really restarted at the PLC (replaced module,
 // cleared DB block …). Only an administrator decides this; a process restart never does.
+// ResetBaseline (optional exact non-negative decimal string) records the counter's actual start
+// reading after reset when non-zero; omitted defaults to "0" (new zeroed counter).
 type CounterResetInput struct {
-	SourceMode string `json:"sourceMode"`
-	Reason     string `json:"reason"`
+	SourceMode    string  `json:"sourceMode"`
+	Reason        string  `json:"reason"`
+	ResetBaseline *string `json:"resetBaseline,omitempty"`
 }
 
-// ConfirmCounterReset resolves a DECREASE_PENDING meter as a real counter reset: the usage
-// counted since the reset (pending_last_raw, the counter restarted from 0) is added once, and the
-// trusted mark becomes the current raw value. Recorded in meter_counter_events + audit. A meter
-// that is not pending is a conflict (nothing to confirm).
+// ConfirmCounterReset resolves a DECREASE_PENDING meter as a real counter reset using exact
+// big.Int decimal arithmetic against PostgreSQL numeric (single authoritative numeric source, R05).
+// Synchronizes both numeric columns (last_raw_value, accumulated) and text mirrors (last_raw_text,
+// accumulated_text) atomically so subsequent V2 readings never compare against stale pre-reset values.
 func ConfirmCounterReset(ctx context.Context, db *sql.DB, assetID, meterID string, in CounterResetInput, actor, requestID string) error {
 	reason := strings.TrimSpace(in.Reason)
 	if len([]rune(reason)) < 2 || len([]rune(reason)) > 200 {
@@ -31,6 +34,14 @@ func ConfirmCounterReset(ctx context.Context, db *sql.DB, assetID, meterID strin
 	case "REAL", "SIMULATION", "TEST":
 	default:
 		return fmt.Errorf("%w: sourceMode REAL | SIMULATION | TEST", ErrInvalid)
+	}
+	resetBase := ZeroExact()
+	if in.ResetBaseline != nil && strings.TrimSpace(*in.ResetBaseline) != "" {
+		parsed, err := ParseExactNonNegative(strings.TrimSpace(*in.ResetBaseline))
+		if err != nil {
+			return fmt.Errorf("%w: invalid resetBaseline: %v", ErrInvalid, err)
+		}
+		resetBase = parsed
 	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -46,32 +57,60 @@ func ConfirmCounterReset(ctx context.Context, db *sql.DB, assetID, meterID strin
 	}
 	var trust string
 	var since sql.NullTime
-	var first, lastPending sql.NullFloat64
-	var acc float64
-	err = tx.QueryRowContext(ctx, `SELECT trust_state, pending_since, pending_first_raw, pending_last_raw, accumulated FROM meter_states WHERE meter_id=$1 AND source_mode=$2 FOR UPDATE`, meterID, in.SourceMode).
-		Scan(&trust, &since, &first, &lastPending, &acc)
+	var firstText, lastPendingText, accText sql.NullString
+	err = tx.QueryRowContext(ctx, `SELECT trust_state, pending_since, pending_first_raw::text, pending_last_raw::text, accumulated::text
+FROM meter_states WHERE meter_id=$1 AND source_mode=$2 FOR UPDATE`, meterID, in.SourceMode).
+		Scan(&trust, &since, &firstText, &lastPendingText, &accText)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
 	if err != nil {
 		return err
 	}
-	if trust != "DECREASE_PENDING" || !since.Valid || !first.Valid || !lastPending.Valid {
+	if trust != "DECREASE_PENDING" || !since.Valid || !firstText.Valid || !lastPendingText.Valid || !accText.Valid {
 		return fmt.Errorf("%w: the meter has no pending decrease to confirm", ErrConflict)
 	}
-	// After a reset the counter starts from 0: the usage since the reset is the latest pending
-	// raw value (the smallest one seen is the evidence of the reset, kept in the event).
-	after := acc + lastPending.Float64
-	if _, err = tx.ExecContext(ctx, `INSERT INTO meter_counter_events(id,meter_id,source_mode,event_kind,pending_since,pending_first_raw,pending_last_raw,accumulated_before,accumulated_after,reason,actor,request_id)
-VALUES($1,$2,$3,'RESET_CONFIRMED',$4,$5,$6,$7,$8,$9,$10,$11)`, platform.ID(), meterID, in.SourceMode, since.Time, first.Float64, lastPending.Float64, acc, after, reason, actor, requestID); err != nil {
+
+	firstVal, err := ParseExactNonNegative(normalizePGNumericText(firstText.String))
+	if err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE meter_states SET last_raw_value=pending_last_raw, accumulated=$3, trust_state='OK', pending_since=NULL, pending_first_raw=NULL, pending_last_raw=NULL, updated_at=now()
-WHERE meter_id=$1 AND source_mode=$2`, meterID, in.SourceMode, after); err != nil {
+	lastPendingVal, err := ParseExactNonNegative(normalizePGNumericText(lastPendingText.String))
+	if err != nil {
+		return err
+	}
+	accVal, err := ParseExactNonNegative(normalizePGNumericText(accText.String))
+	if err != nil {
+		return err
+	}
+	if lastPendingVal.Cmp(resetBase) < 0 {
+		return fmt.Errorf("%w: resetBaseline (%s) exceeds pending_last_raw (%s)", ErrInvalid, resetBase.String(), lastPendingVal.String())
+	}
+	deltaSinceReset, err := lastPendingVal.Sub(resetBase)
+	if err != nil {
+		return err
+	}
+	afterVal := accVal.Add(deltaSinceReset)
+
+	firstStr := firstVal.String()
+	lastPendingStr := lastPendingVal.String()
+	accStr := accVal.String()
+	afterStr := afterVal.String()
+
+	if _, err = tx.ExecContext(ctx, `INSERT INTO meter_counter_events(id,meter_id,source_mode,event_kind,pending_since,pending_first_raw,pending_last_raw,accumulated_before,accumulated_after,reason,actor,request_id)
+VALUES($1,$2,$3,'RESET_CONFIRMED',$4,$5::numeric,$6::numeric,$7::numeric,$8::numeric,$9,$10,$11)`,
+		platform.ID(), meterID, in.SourceMode, since.Time, firstStr, lastPendingStr, accStr, afterStr, reason, actor, requestID); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE meter_states SET
+last_raw_value=$3::numeric, last_raw_text=$3,
+accumulated=$4::numeric, accumulated_text=$4,
+trust_state='OK', pending_since=NULL, pending_first_raw=NULL, pending_last_raw=NULL, updated_at=now()
+WHERE meter_id=$1 AND source_mode=$2`, meterID, in.SourceMode, lastPendingStr, afterStr); err != nil {
 		return err
 	}
 	if err = auditlog.Write(ctx, tx, auditlog.Event{Actor: actor, Project: project, Action: "meter_counter_reset_confirmed", Result: "success:" + in.SourceMode, RequestID: requestID,
-		Change: map[string]any{"meter": meterID, "accumulatedBefore": acc, "accumulatedAfter": after, "reason": reason}}); err != nil {
+		Change: map[string]any{"meter": meterID, "accumulatedBefore": accStr, "accumulatedAfter": afterStr, "resetBaseline": resetBase.String(), "reason": reason}}); err != nil {
 		return err
 	}
 	return tx.Commit()

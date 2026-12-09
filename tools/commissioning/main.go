@@ -42,7 +42,33 @@ func main() {
 	newCfgSHA := fs.String("new-config-sha256", "", "new config SHA-256 (bumps configRevision)")
 	brokerHost := fs.String("broker-host", "mosquitto.isolated.invalid", "planned broker FQDN for cert-plan")
 	brokerPort := fs.Int("broker-port", 8883, "planned mTLS broker port for cert-plan")
+	revFile := fs.String("revocation-file", "", "persistent external revocation JSON manifest path (R07)")
+	sentinelFile := fs.String("sentinel-file", "", "persistent post-restore freeze sentinel JSON path (R07)")
+	restoreEpoch := fs.String("restore-epoch", "", "unique restore epoch identifier (R07)")
 	_ = fs.Parse(os.Args[2:])
+
+	if cmd == "external-revoke" {
+		if *revFile == "" || *runtimeID == "" {
+			fail("external-revoke requires --revocation-file and --runtime-id")
+		}
+		m, err := commissioning.AppendExternalRevocationFile(*revFile, *runtimeID, *actor, *reason, time.Now().UTC())
+		if err != nil {
+			fail(err.Error())
+		}
+		writeJSON(m)
+		return
+	}
+	if cmd == "restore-freeze" && *dbURL == "" {
+		if *sentinelFile == "" || *restoreEpoch == "" {
+			fail("restore-freeze without --database-url requires --sentinel-file and --restore-epoch")
+		}
+		s, err := commissioning.WriteRestoreSentinel(*sentinelFile, *restoreEpoch, *actor, *reason, time.Now().UTC())
+		if err != nil {
+			fail(err.Error())
+		}
+		writeJSON(s)
+		return
+	}
 
 	if cmd == "cert-plan" {
 		if *reqFile == "" {
@@ -140,6 +166,17 @@ func main() {
 			fail(err.Error())
 		}
 		writeJSON(v)
+	case "restore-freeze":
+		if *sentinelFile != "" {
+			if _, err := commissioning.WriteRestoreSentinel(*sentinelFile, *restoreEpoch, *actor, *reason, time.Now().UTC()); err != nil {
+				fail(err.Error())
+			}
+		}
+		frozen, err := commissioning.FreezeAllRealAfterRestore(ctx, db, *actor, *restoreEpoch+": "+*reason, reqID, time.Now().UTC())
+		if err != nil {
+			fail(err.Error())
+		}
+		writeJSON(map[string]any{"frozenRuntimes": frozen, "restoreEpoch": *restoreEpoch, "sentinelFile": *sentinelFile})
 	default:
 		usage()
 		os.Exit(2)
@@ -171,5 +208,5 @@ func fail(msg string) {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "Usage: commissioning <plan|apply|transition|capability|bump-revision|cert-plan> [flags]")
+	fmt.Fprintln(os.Stderr, "Usage: commissioning <plan|apply|transition|capability|bump-revision|cert-plan|external-revoke|restore-freeze> [flags]")
 }

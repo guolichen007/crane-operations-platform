@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "1.2",
+  "assetDeviceId": "ASSET-GOLD-001",
+  "sampledAt": "2026-12-09T08:30:00Z",
+  "quality": "GOOD",
+  "values": {
+    "position.x": 18.45,
+    "position.y": null,
+    "load": 12.5,
+    "mode": "AUTO"
+  }
+}

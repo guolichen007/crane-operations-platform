@@ -30,8 +30,12 @@ async function oidcLogin(page: Page, username: string): Promise<void> {
 }
 
 async function oidcLogout(page: Page): Promise<void> {
-  await page.getByTestId('production-session').getByRole('button', { name: '退出' }).click();
+  await Promise.all([
+    page.waitForURL((u) => u.pathname === '/' && (!u.hash || u.hash === '#/' || u.hash.startsWith('#/assets'))),
+    page.getByTestId('production-session').getByRole('button', { name: '退出' }).click(),
+  ]);
   await expect(page.getByTestId('brand-login-cover')).toBeVisible();
+  await page.waitForLoadState('networkidle');
 }
 
 async function ctrlPost(path: string, body?: unknown): Promise<Record<string, unknown>> {

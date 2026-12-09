@@ -428,7 +428,7 @@ VALUES($1,$2,$3,'hoist.cycles','cycles','CUMULATIVE','count','ASSET','raw','ACTI
 			ConfigSchemaVersion: 1, Status: "READY", SyntheticFixture: true,
 			TenantID: strp("tenant-syn"), ProjectID: strp("P-SYN"), AssetDeviceID: &assetID, RuntimeDeviceID: &runtimeID,
 			RuntimeInstanceID: &instID, SourceNamespace: &ns, BindingRevision: 1, ConfigRevision: 1,
-			AdapterKind: "http_v1_2", AdapterVersion: "1.2.0", SourceBaseURL: &httpSrv.URL, BrokerURL: &brokerURL,
+			AdapterKind: "http_v1_2_ext", AdapterVersion: "1.2.0-ext", SourceBaseURL: &httpSrv.URL, BrokerURL: &brokerURL,
 			CertDir: &certsDir, DataDir: &dataDir, DiskBudgetBytes: 4 * 1024 * 1024,
 			PollIntervalMs: 300, MeterIntervalMs: 600, EventIntervalMs: 600, HeartbeatIntervalMs: 500, SnapshotIntervalMs: 400,
 			HTTPTimeoutMs: 1000, MaxResponseBytes: 64 * 1024, FutureSkewSeconds: 30, SoftwareVersion: "rf01-iso",

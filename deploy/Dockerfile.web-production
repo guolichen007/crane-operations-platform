@@ -11,12 +11,14 @@ RUN npm run build
 FROM alpine:3.23@sha256:ff7f0c727dd796aa36787bfcd9a64bf35a6ce72a73451b3359fde849b6703d63
 # Alpine maintains security backports for nginx and its small runtime dependency set.
 # Avoid the older upstream image's bundled curl/image/XML modules.
-RUN apk upgrade --no-cache && addgroup -S -g 101 nginx && adduser -S -D -H -u 101 -G nginx nginx && apk add --no-cache nginx ca-certificates
+# Alpine 3.23's upgraded busybox reserves GID 101 for klogd; assign nginx its own dedicated
+# non-root UID/GID 10002 (never reusing an existing system group) and preserve read-only runtime.
+RUN apk upgrade --no-cache && addgroup -g 10002 nginx && adduser -D -H -u 10002 -G nginx nginx && apk add --no-cache nginx ca-certificates && chown -R 10002:10002 /var/lib/nginx /var/log/nginx
 ARG SOURCE_SHA
 LABEL org.opencontainers.image.revision=$SOURCE_SHA org.opencontainers.image.source="https://github.com/guolichen007/crane-operations-platform"
-COPY deploy/nginx/production.conf /etc/nginx/nginx.conf
+COPY --chmod=0644 deploy/nginx/production.conf /etc/nginx/nginx.conf
 COPY --from=build /src/apps/web-console/dist /usr/share/nginx/html
 COPY licenses /usr/share/licenses/crane/
 COPY THIRD_PARTY_NOTICES.md /usr/share/licenses/crane/THIRD_PARTY_NOTICES.md
-USER 101:101
+USER 10002:10002
 ENTRYPOINT ["nginx", "-g", "daemon off;"]

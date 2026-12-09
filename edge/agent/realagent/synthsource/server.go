@@ -169,6 +169,8 @@ func (s *Server) Handler() http.Handler {
 		switch kind {
 		case "snapshot":
 			_ = json.NewEncoder(w).Encode(map[string]any{
+				"schemaVersion":     "1.2-ext",
+				"assetDeviceId":     assetID,
 				"deviceId":          assetID,
 				"sourceEpoch":       epoch,
 				"sampledAt":         nil,
@@ -179,9 +181,11 @@ func (s *Server) Handler() http.Handler {
 			})
 		case "meters":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"deviceId":    assetID,
-				"sourceEpoch": epoch,
-				"meters":      meters,
+				"schemaVersion": "1.2-ext",
+				"assetDeviceId": assetID,
+				"deviceId":      assetID,
+				"sourceEpoch":   epoch,
+				"meters":        meters,
 			})
 		case "events":
 			after := r.URL.Query().Get("after")
@@ -217,11 +221,13 @@ func (s *Server) Handler() http.Handler {
 			}
 			hasMore := afterIdx+len(filtered) < len(events)
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"deviceId":    assetID,
-				"sourceEpoch": epoch,
-				"nextCursor":  nextCursor,
-				"hasMore":     hasMore,
-				"events":      filtered,
+				"schemaVersion": "1.2-ext",
+				"assetDeviceId": assetID,
+				"deviceId":      assetID,
+				"sourceEpoch":   epoch,
+				"nextCursor":    nextCursor,
+				"hasMore":       hasMore,
+				"events":        filtered,
 			})
 		default:
 			http.NotFound(w, r)

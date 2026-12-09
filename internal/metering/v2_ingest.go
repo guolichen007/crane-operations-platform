@@ -55,7 +55,7 @@ func IngestV2Meter(ctx context.Context, db *sql.DB, env contractv2.Envelope, raw
 		Ack: contractv2.DataAckPayload{
 			SourceMessageId:     env.MessageId,
 			SourcePayloadDigest: digest,
-			Result:              "REJECTED",
+			Result:              "RETRY",
 			Code:                "INTERNAL_ERROR",
 			Duplicate:           false,
 		},
@@ -63,6 +63,7 @@ func IngestV2Meter(ctx context.Context, db *sql.DB, env contractv2.Envelope, raw
 
 	batch, err := contractv2.Payload[contractv2.MeterBatchPayload](env)
 	if err != nil {
+		res.Ack.Result = "REJECTED"
 		res.Ack.Code = "BAD_PAYLOAD"
 		return res, err
 	}
@@ -77,11 +78,24 @@ func IngestV2Meter(ctx context.Context, db *sql.DB, env contractv2.Envelope, raw
 
 	auth, err := commissioning.AuthorizeIngest(ctx, tx, env)
 	if err != nil {
+		// R03: Strictly distinguish infrastructure DB errors & transient PAUSED states from permanent REJECTED!
+		if !commissioning.IsAuthorizationDenial(err) {
+			res.Ack.Result = "RETRY"
+			res.Ack.Code = "DB_AUTH_ERROR"
+			return res, err
+		}
+		if commissioning.IsTransientPause(err) {
+			res.Ack.Result = "RETRY"
+			res.Ack.Code = "RUNTIME_PAUSED"
+			return res, err
+		}
+		res.Ack.Result = "REJECTED"
 		res.Ack.Code = "UNAUTHORIZED"
 		return res, err
 	}
 	res.AssetID = auth.AssetID
 	if batch.SourceNamespace != auth.SourceNamespace {
+		res.Ack.Result = "REJECTED"
 		res.Ack.Code = "NAMESPACE_MISMATCH"
 		return res, fmt.Errorf("%w: sourceNamespace mismatch", commissioning.ErrUnauthorized)
 	}
@@ -122,10 +136,10 @@ func IngestV2Meter(ctx context.Context, db *sql.DB, env contractv2.Envelope, raw
 		return res, nil
 	}
 
-	// Step 2: Load all meter definitions for this asset and validate EVERY sample before mutating state.
+	// Step 2: Load all meter definitions for this asset with FOR SHARE (deterministic order) and validate EVERY sample.
 	defs := map[string]v2MeterDef{}
 	rows, err := tx.QueryContext(ctx, `SELECT d.id, d.meter_code, p.point_code, d.metric, d.meter_kind, d.unit, d.status, p.confirmation_status
-FROM meter_definitions d JOIN telemetry_points p ON p.id=d.point_id WHERE d.asset_id=$1`, auth.AssetID)
+FROM meter_definitions d JOIN telemetry_points p ON p.id=d.point_id WHERE d.asset_id=$1 ORDER BY d.id FOR SHARE`, auth.AssetID)
 	if err != nil {
 		res.Ack.Result = "RETRY"
 		res.Ack.Code = "DB_READ_DEFS"
@@ -161,8 +175,16 @@ FROM meter_definitions d JOIN telemetry_points p ON p.id=d.point_id WHERE d.asse
 		if d.status != "ACTIVE" {
 			return rejectBatch("METER_NOT_ACTIVE", "meter definition not ACTIVE: "+s.MeterCode)
 		}
-		if !auth.HasActiveCapability(commissioning.CapC3Meter(s.MeterCode)) {
-			return rejectBatch("CAPABILITY_NOT_ACTIVE", "C3 capability not ACTIVE for "+s.MeterCode)
+		if okCap, capReason := auth.HasActiveCapabilityAt(commissioning.CapC3Meter(s.MeterCode), s.ObservedAt); !okCap {
+			if capReason == "CAPABILITY_PAUSED" {
+				res.Ack.Result = "RETRY"
+				res.Ack.Code = capReason
+				return res, fmt.Errorf("%w: %s", commissioning.ErrTemporarilyPaused, capReason)
+			}
+			if capReason == "CAPABILITY_NOT_CONFIGURED" {
+				capReason = "CAPABILITY_NOT_ACTIVE"
+			}
+			return rejectBatch(capReason, "C3 capability check failed for "+s.MeterCode+": "+capReason)
 		}
 		if d.unit != s.Unit {
 			return rejectBatch("UNIT_MISMATCH", fmt.Sprintf("meter %s expected unit %s got %s", s.MeterCode, d.unit, s.Unit))
@@ -264,7 +286,8 @@ func applyV2MeterSample(ctx context.Context, tx *sql.Tx, env contractv2.Envelope
 	var lastRawText, accText, lastBootID, lastEpoch, lastSourceSeq sql.NullString
 	var lastBootSeq, lastSeq sql.NullInt64
 	var trustState string
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(last_raw_text, last_raw_value::text), COALESCE(accumulated_text, accumulated::text), last_boot_id, last_boot_seq, last_sequence, trust_state, last_counter_epoch, last_source_seq
+	// R05: PostgreSQL numeric columns (last_raw_value::text, accumulated::text) are the SINGLE authoritative numeric source.
+	if err := tx.QueryRowContext(ctx, `SELECT last_raw_value::text, accumulated::text, last_boot_id, last_boot_seq, last_sequence, trust_state, last_counter_epoch, last_source_seq
 FROM meter_states WHERE meter_id=$1 AND source_mode='REAL' FOR UPDATE`, d.id).
 		Scan(&lastRawText, &accText, &lastBootID, &lastBootSeq, &lastSeq, &trustState, &lastEpoch, &lastSourceSeq); err != nil {
 		return err
@@ -355,11 +378,17 @@ VALUES($1,'REAL',$2,$3,$4,$5,$6,$7,$8::numeric,$9,0,0,$10,$11) ON CONFLICT DO NO
 	isOutOfOrder := false
 	if s.SourceSeq != nil && lastSourceSeq.Valid && lastSourceSeq.String != "" &&
 		(s.CounterEpoch == nil || !lastEpoch.Valid || *s.CounterEpoch == lastEpoch.String) {
-		if contractv2.CompareDecimalUint(*s.SourceSeq, lastSourceSeq.String) < 0 {
+		// R09: Duplicate or regressed sourceSeq within the same counterEpoch is out-of-order (never advances).
+		if contractv2.CompareDecimalUint(*s.SourceSeq, lastSourceSeq.String) <= 0 {
 			isOutOfOrder = true
 		}
-	} else if lastSeq.Valid && (env.BootSeq < lastBootSeq.Int64 || (env.BootSeq == lastBootSeq.Int64 && env.BootId == lastBootID.String && env.Sequence < lastSeq.Int64)) {
-		isOutOfOrder = true
+	} else if lastSeq.Valid {
+		// R09: Reject older bootSeq, same bootSeq with conflicting bootId, or non-increasing sequence.
+		if env.BootSeq < lastBootSeq.Int64 ||
+			(env.BootSeq == lastBootSeq.Int64 && lastBootID.Valid && env.BootId != lastBootID.String) ||
+			(env.BootSeq == lastBootSeq.Int64 && env.BootId == lastBootID.String && env.Sequence <= lastSeq.Int64) {
+			isOutOfOrder = true
+		}
 	}
 
 	switch {
@@ -394,10 +423,15 @@ VALUES($1,'REAL',$2,$3,$4,$5,$6,$7,$8::numeric,$9,0,0,$10,$11) ON CONFLICT DO NO
 		acc = acc.Add(delta)
 	}
 
-	if _, err := tx.ExecContext(ctx, `INSERT INTO meter_readings(meter_id,source_mode,runtime_device_id,message_id,boot_id,boot_seq,sequence,sampled_at,raw_value,quality,delta,accumulated,anomaly,fact_id,counter_epoch,source_seq)
+	tag, err := tx.ExecContext(ctx, `INSERT INTO meter_readings(meter_id,source_mode,runtime_device_id,message_id,boot_id,boot_seq,sequence,sampled_at,raw_value,quality,delta,accumulated,anomaly,fact_id,counter_epoch,source_seq)
 VALUES($1,'REAL',$2,$3,$4,$5,$6,$7,$8,$9,$10::numeric,$11::numeric,NULLIF($12,''),$13,$14,$15) ON CONFLICT DO NOTHING`,
-		d.id, env.DeviceId, env.MessageId, env.BootId, env.BootSeq, env.Sequence, sampledAt, exactOrNil(val), s.Quality, delta.String(), acc.String(), anomaly, s.FactId, s.CounterEpoch, s.SourceSeq); err != nil {
+		d.id, env.DeviceId, env.MessageId, env.BootId, env.BootSeq, env.Sequence, sampledAt, exactOrNil(val), s.Quality, delta.String(), acc.String(), anomaly, s.FactId, s.CounterEpoch, s.SourceSeq)
+	if err != nil {
 		return err
+	}
+	// R09: If meter_readings already contained this reading (ON CONFLICT DO NOTHING -> 0 rows), do NOT re-apply accumulation!
+	if inserted, _ := tag.RowsAffected(); inserted == 0 {
+		return nil
 	}
 
 	if holdPending {
@@ -417,7 +451,7 @@ WHERE meter_id=$1 AND source_mode='REAL'`,
 			d.id, val.String(), env.BootId, env.BootSeq, env.Sequence, sampledAt, acc.String(), s.Quality, now, s.CounterEpoch, s.SourceSeq)
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE meter_states SET last_quality=$2, readings=readings+1, updated_at=$3 WHERE meter_id=$1 AND source_mode='REAL'`,
+	_, err = tx.ExecContext(ctx, `UPDATE meter_states SET last_quality=$2, readings=readings+1, updated_at=$3 WHERE meter_id=$1 AND source_mode='REAL'`,
 		d.id, s.Quality, now)
 	return err
 }

@@ -9,6 +9,7 @@ import (
 	contract "github.com/guolichen007/crane-operations-platform/contracts/go"
 	contractv2 "github.com/guolichen007/crane-operations-platform/contracts/go/v2"
 	"github.com/guolichen007/crane-operations-platform/deploy/postgres/migrations"
+	"github.com/guolichen007/crane-operations-platform/internal/commissioning"
 	"github.com/guolichen007/crane-operations-platform/internal/geo"
 	"github.com/guolichen007/crane-operations-platform/internal/metering"
 	"github.com/guolichen007/crane-operations-platform/internal/operations"
@@ -108,6 +109,25 @@ func Run(args []string) error {
 		}
 		return values
 	}
+	// R07: Enforce persistent external revocation manifest & post-restore freeze gate BEFORE starting MQTT ingest.
+	recRep, err := commissioning.ApplyStartupRecoveryGate(
+		startup,
+		db,
+		os.Getenv("CRANE_EXTERNAL_REVOCATION_FILE"),
+		os.Getenv("CRANE_RESTORE_FREEZE_FILE"),
+		time.Now().UTC(),
+	)
+	if err != nil {
+		return fmt.Errorf("startup recovery gate failed (fail-closed): %w", err)
+	}
+	if recRep.ExternalRevokedLoaded > 0 || recRep.RestoreFreezeApplied {
+		logger.Warn("startup recovery gate enforced", "event", "startup_recovery_gate",
+			"externalRevokedLoaded", recRep.ExternalRevokedLoaded,
+			"restoreFreezeApplied", recRep.RestoreFreezeApplied,
+			"frozenRuntimes", recRep.FrozenRuntimes,
+			"restoreEpoch", recRep.RestoreEpoch)
+	}
+
 	leases := session.New(db, time.Duration(c.TTL)*time.Second, time.Duration(c.Grace)*time.Second)
 	var wsClients atomic.Int64
 	rt, e := startRuntime(ctx, c, db, manifest, store, leases, logger)
@@ -250,7 +270,8 @@ func startRuntime(ctx context.Context, c platform.Config, db *sql.DB, manifest c
 	cloudBoot := platform.ID()
 	var cloudSequence atomic.Int64
 	allSubs := append(fleet.Subscriptions(manifest), fleet.SubscriptionsV2(manifest)...)
-	broker, e := platform.Connect(ctx, c, "cloud-api", allSubs, nil, func(topic string, b []byte, _ time.Duration) error {
+	broker, e := platform.ConnectWithMeta(ctx, c, "cloud-api", allSubs, nil, func(meta platform.MQTTMessageMeta) error {
+		topic, b := meta.Topic, meta.Payload
 		mqttMessages.Add(1)
 		if strings.HasPrefix(topic, "crane/v2/") {
 			env2, err := contractv2.Decode(topic, b)
@@ -263,7 +284,7 @@ func startRuntime(ctx context.Context, c platform.Config, db *sql.DB, manifest c
 			var res v2ingest.IngestResult
 			switch env2.Kind {
 			case "BIRTH", "LWT", "DEATH":
-				res, err = v2ingest.HandlePresence(callCtx, db, env2, time.Now().UTC())
+				res, err = v2ingest.HandlePresenceWithOptions(callCtx, db, env2, time.Now().UTC(), meta.Retained)
 			case "HEARTBEAT":
 				res, err = v2ingest.HandleHeartbeat(callCtx, db, env2, time.Now().UTC())
 			case "SNAPSHOT", "LIVE":

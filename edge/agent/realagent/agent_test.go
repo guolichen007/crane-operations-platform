@@ -31,7 +31,7 @@ func testConfig(baseURL, dataDir string) realagent.Config {
 		SourceNamespace:     strp("http.v1_2.syn"),
 		BindingRevision:     1,
 		ConfigRevision:      1,
-		AdapterKind:         "http_v1_2",
+		AdapterKind:         "http_v1_2_ext",
 		AdapterVersion:      "1.2.0",
 		SourceBaseURL:       strp(baseURL),
 		BrokerURL:           strp("tls://127.0.0.1:8883"),
