@@ -1,0 +1,55 @@
+# DRAFT REAL Edge Agent Configuration Template (R-F01)
+# WARNING: status=DRAFT and null placeholders intentionally FAIL CLOSED on startup.
+# Do NOT populate real site credentials, IP addresses, or customer identifiers in tracked files.
+configSchemaVersion: 1
+status: DRAFT
+syntheticFixture: false
+tenantId: null
+projectId: null
+assetDeviceId: null
+runtimeDeviceId: null
+runtimeInstanceId: null
+sourceNamespace: null
+bindingRevision: 1
+configRevision: 1
+adapterKind: http_v1_2
+adapterVersion: "1.2.0"
+sourceBaseUrl: null
+authTokenEnv: "CRANE_SOURCE_READ_TOKEN"
+brokerUrl: null
+certDir: null
+dataDir: null
+diskBudgetBytes: 67108864
+pollIntervalMs: 1000
+meterIntervalMs: 60000
+eventIntervalMs: 1000
+heartbeatIntervalMs: 15000
+snapshotIntervalMs: 2000
+httpTimeoutMs: 2000
+maxResponseBytes: 262144
+futureSkewSeconds: 30
+softwareVersion: "real-agent-v2-rc1"
+enableReliable: false
+signals:
+  - signalCode: position.x
+    sourceField: position.x
+    valueKind: NUMBER
+    expectedUnit: m
+  - signalCode: position.y
+    sourceField: position.y
+    valueKind: NUMBER
+    expectedUnit: m
+  - signalCode: position.z
+    sourceField: position.z
+    valueKind: NUMBER
+    expectedUnit: m
+  - signalCode: load
+    sourceField: load
+    valueKind: NUMBER
+    expectedUnit: t
+  - signalCode: mode
+    sourceField: mode
+    valueKind: ENUM
+  - signalCode: machine.state
+    sourceField: machine.state
+    valueKind: ENUM

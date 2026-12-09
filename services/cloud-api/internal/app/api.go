@@ -227,6 +227,7 @@ func (h *apiHandler) register(mux *http.ServeMux) error {
 	h.registerOperations(api)
 	h.registerPersonnel(api)
 	h.registerMaintenance(api)
+	h.registerCommissioning(api)
 	// Deployment environment sentinel: an operator-set, server-side value that a
 	// write-capable test suite reads (after login, before any write) to prove it is
 	// talking to the intended isolated environment. Unset → "" (production never

@@ -173,7 +173,7 @@ s.source_mode,s.runtime_device_id,s.last_raw_value,s.accumulated,
 (SELECT s.accumulated - b.baseline_accumulated + b.initial_usage FROM equipment_meter_baselines b JOIN asset_equipment_installations e ON e.id=b.equipment_installation_id
   WHERE b.meter_id=d.id AND b.source_mode=s.source_mode AND e.semantic_slot=d.equipment_slot AND e.asset_id=d.asset_id AND e.valid_to IS NULL ORDER BY b.recorded_at DESC LIMIT 1),
 s.last_sampled_at,s.last_quality,COALESCE(s.readings,0),
-(SELECT v.value FROM daily_metric_values v WHERE v.meter_id=d.id AND v.source_mode=s.source_mode ORDER BY v.day DESC LIMIT 1),
+(SELECT v.value FROM daily_metric_values v WHERE v.meter_id=d.id AND v.source_mode=s.source_mode AND v.day=(now() AT TIME ZONE 'Asia/Shanghai')::date LIMIT 1),
 s.trust_state, s.pending_last_raw, s.pending_since,
 COALESCE((SELECT b.initial_usage IS NOT NULL FROM equipment_meter_baselines b JOIN asset_equipment_installations e ON e.id=b.equipment_installation_id
   WHERE b.meter_id=d.id AND b.source_mode=s.source_mode AND e.semantic_slot=d.equipment_slot AND e.asset_id=d.asset_id AND e.valid_to IS NULL ORDER BY b.recorded_at DESC LIMIT 1), false)

@@ -108,8 +108,18 @@ FROM maintenance_alerts a JOIN maintenance_rules r ON r.id=a.rule_id JOIN asset_
 	if err != nil {
 		return WorkOrder{}, err
 	}
+	// Serialize obligation / attempt creation per (rule, mode, cycle).
+	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(7160023, hashtext($1))`, fmt.Sprintf("%s|%s|%d", ruleID, mode, cycle)); err != nil {
+		return WorkOrder{}, err
+	}
+	var oblStatus string
+	if err = tx.QueryRowContext(ctx, `SELECT status FROM maintenance_obligations WHERE rule_id=$1 AND source_mode=$2 AND cycle_no=$3 FOR UPDATE`, ruleID, mode, cycle).Scan(&oblStatus); err == nil && oblStatus == "SATISFIED" {
+		return WorkOrder{}, fmt.Errorf("%w: cycle %d obligation is already satisfied", ErrConflict, cycle)
+	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return WorkOrder{}, err
+	}
 	var existing string
-	err = tx.QueryRowContext(ctx, `SELECT id FROM maintenance_work_orders WHERE rule_id=$1 AND source_mode=$2 AND cycle_no=$3 AND status<>'CANCELLED'`, ruleID, mode, cycle).Scan(&existing)
+	err = tx.QueryRowContext(ctx, `SELECT id FROM maintenance_work_orders WHERE rule_id=$1 AND source_mode=$2 AND cycle_no=$3 AND status IN ('OPEN','ASSIGNED','IN_PROGRESS')`, ruleID, mode, cycle).Scan(&existing)
 	if err == nil {
 		if _, err = tx.ExecContext(ctx, `UPDATE maintenance_alerts SET status='WORK_ORDER', work_order_id=$2 WHERE id=$1 AND status='OPEN'`, alertID, existing); err != nil {
 			return WorkOrder{}, err
@@ -120,6 +130,10 @@ FROM maintenance_alerts a JOIN maintenance_rules r ON r.id=a.rule_id JOIN asset_
 		return GetWorkOrder(ctx, db, existing)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
+		return WorkOrder{}, err
+	}
+	// Ensure OPEN obligation row exists for (rule, mode, cycle).
+	if _, err = tx.ExecContext(ctx, `INSERT INTO maintenance_obligations(rule_id, source_mode, cycle_no, status) VALUES($1,$2,$3,'OPEN') ON CONFLICT DO NOTHING`, ruleID, mode, cycle); err != nil {
 		return WorkOrder{}, err
 	}
 	woType := map[string]string{"MAINTENANCE": "PREVENTIVE", "CALIBRATION": "CALIBRATION", "INSPECTION": "INSPECTION", "REPLACEMENT": "REPLACEMENT"}[kind]
@@ -165,23 +179,31 @@ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`, id, code, project, 
 
 // Transition is one requested state change.
 type Transition struct {
-	To         string     `json:"to"`
-	AssignedTo string     `json:"assignedTo"`
-	Result     string     `json:"result"` // COMPLETED: DONE | DONE_WITH_FINDINGS | NOT_DONE
-	Basis      string     `json:"basis"`  // COMPLETED: what was done / on what basis
-	Note       string     `json:"note"`
-	PlannedAt  *time.Time `json:"plannedAt"`
+	To                  string     `json:"to"`
+	AssignedTo          string     `json:"assignedTo"`
+	Result              string     `json:"result"`                        // COMPLETED: DONE | DONE_WITH_FINDINGS | NOT_DONE
+	SatisfiesObligation *bool      `json:"satisfiesObligation,omitempty"` // optional for DONE_WITH_FINDINGS (default true); forced false on NOT_DONE
+	Basis               string     `json:"basis"`                         // COMPLETED: what was done / on what basis
+	Note                string     `json:"note"`
+	PlannedAt           *time.Time `json:"plannedAt"`
 	// Replacement (COMPLETED of a REPLACEMENT / PREVENTIVE order with a slot): the replaced instance.
 	Replacement *ReplacementInput `json:"replacement"`
 	// Wire-rope inspection recorded with the completion of an INSPECTION order on a WIRE_ROPE slot.
 	RopeInspection *RopeInspectionInput `json:"ropeInspection"`
 }
 
+type ReplacementMeterBaseline struct {
+	MeterCode    string   `json:"meterCode"`
+	InitialUsage *float64 `json:"initialUsage"` // nil = unknown (数据不足, never coerced to 0)
+	Unit         string   `json:"unit,omitempty"`
+}
+
 type ReplacementInput struct {
-	SerialNumber  string   `json:"serialNumber"`
-	CatalogItemID string   `json:"catalogItemId"`
-	Reason        string   `json:"reason"`
-	InitialUsage  *float64 `json:"initialUsage"` // usage of the new instance before installation (null = new part = 0)
+	SerialNumber   string                     `json:"serialNumber"`
+	CatalogItemID  string                     `json:"catalogItemId"`
+	Reason         string                     `json:"reason"`
+	InitialUsage   *float64                   `json:"initialUsage"`             // legacy single-value override (REAL unknown stays NULL when omitted)
+	MeterBaselines []ReplacementMeterBaseline `json:"meterBaselines,omitempty"` // per-meter independent baselines
 }
 
 type RopeInspectionInput struct {
@@ -242,20 +264,58 @@ func TransitionWorkOrder(ctx context.Context, db *sql.DB, id string, version int
 		if strings.TrimSpace(t.Basis) == "" {
 			return w, fmt.Errorf("%w: basis (what was done) required", ErrInvalid)
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE maintenance_work_orders SET status='COMPLETED', completed_at=$2, completed_by=$3, result=$4, basis=$5, notes=$6, version=version+1, updated_at=now() WHERE id=$1`,
-			id, now, actor, t.Result, t.Basis, t.Note); err != nil {
+		// NOT_DONE must NEVER mutate the asset equipment ledger via the replacement branch!
+		if t.Result == "NOT_DONE" && t.Replacement != nil {
+			return w, fmt.Errorf("%w: NOT_DONE work order cannot execute equipment replacement", ErrInvalid)
+		}
+		satisfies := t.Result == "DONE"
+		if t.Result == "DONE_WITH_FINDINGS" {
+			satisfies = t.SatisfiesObligation == nil || *t.SatisfiesObligation
+		}
+		if t.Result == "NOT_DONE" && t.SatisfiesObligation != nil && *t.SatisfiesObligation {
+			return w, fmt.Errorf("%w: NOT_DONE cannot satisfy a maintenance obligation", ErrInvalid)
+		}
+		if satisfies && w.RuleID != nil && w.CycleNo != nil {
+			// Lock the obligation row for (rule, mode, cycle) so two concurrent satisfying completions
+			// can never satisfy the same cycle twice.
+			if _, err = tx.ExecContext(ctx, `INSERT INTO maintenance_obligations(rule_id, source_mode, cycle_no, status) VALUES($1,$2,$3,'OPEN') ON CONFLICT DO NOTHING`, *w.RuleID, w.SourceMode, *w.CycleNo); err != nil {
+				return w, err
+			}
+			var oblStatus string
+			if err = tx.QueryRowContext(ctx, `SELECT status FROM maintenance_obligations WHERE rule_id=$1 AND source_mode=$2 AND cycle_no=$3 FOR UPDATE`, *w.RuleID, w.SourceMode, *w.CycleNo).Scan(&oblStatus); err != nil {
+				return w, err
+			}
+			if oblStatus == "SATISFIED" {
+				return w, fmt.Errorf("%w: maintenance obligation for cycle %d is already satisfied", ErrConflict, *w.CycleNo)
+			}
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE maintenance_work_orders SET status='COMPLETED', completed_at=$2, completed_by=$3, result=$4, basis=$5, notes=$6, satisfies_obligation=$7, version=version+1, updated_at=now() WHERE id=$1`,
+			id, now, actor, t.Result, t.Basis, t.Note, satisfies); err != nil {
 			return w, err
 		}
-		if t.Result != "NOT_DONE" {
+		if satisfies {
 			if _, err = tx.ExecContext(ctx, `UPDATE maintenance_alerts SET status='CLOSED', closed_at=$2 WHERE work_order_id=$1`, id, now); err != nil {
 				return w, err
 			}
-			// Next cycle anchor: the meter accumulated at completion.
-			if w.RuleID != nil {
-				if _, err = tx.ExecContext(ctx, `UPDATE maintenance_schedules s SET anchor_meter=(SELECT ms.accumulated FROM maintenance_rules r JOIN meter_states ms ON ms.meter_id=r.meter_id AND ms.source_mode=s.source_mode WHERE r.id=s.rule_id)
-WHERE s.rule_id=$1 AND s.source_mode=$2`, *w.RuleID, w.SourceMode); err != nil {
+			if w.RuleID != nil && w.CycleNo != nil {
+				if _, err = tx.ExecContext(ctx, `UPDATE maintenance_obligations SET status='SATISFIED', satisfied_by_work_order_id=$4, satisfied_at=$5, satisfied_by=$6, satisfaction_basis=$7, row_version=row_version+1, updated_at=now()
+WHERE rule_id=$1 AND source_mode=$2 AND cycle_no=$3`, *w.RuleID, w.SourceMode, *w.CycleNo, id, now, actor, t.Basis); err != nil {
 					return w, err
 				}
+			}
+			// Next cycle anchor: the meter accumulated at completion ONLY when meter is trusted (not DECREASE_PENDING or future clock).
+			if w.RuleID != nil {
+				if _, err = tx.ExecContext(ctx, `UPDATE maintenance_schedules s SET anchor_meter=(
+SELECT ms.accumulated FROM maintenance_rules r JOIN meter_states ms ON ms.meter_id=r.meter_id AND ms.source_mode=s.source_mode
+WHERE r.id=s.rule_id AND ms.trust_state='OK' AND (ms.last_sampled_at IS NULL OR ms.last_sampled_at <= $3))
+WHERE s.rule_id=$1 AND s.source_mode=$2`, *w.RuleID, w.SourceMode, now.Add(V2FutureSkewTolerance)); err != nil {
+					return w, err
+				}
+			}
+		} else {
+			// NOT_DONE or partial non-satisfying completion: keep the cycle obligation OPEN and reopen alerts for rework!
+			if _, err = tx.ExecContext(ctx, `UPDATE maintenance_alerts SET status='OPEN', work_order_id=NULL WHERE work_order_id=$1`, id); err != nil {
+				return w, err
 			}
 		}
 		if t.Replacement != nil {
@@ -335,32 +395,36 @@ SELECT $1,asset_id,$2,type_code,$3,NULLIF($4,''),semantic_slot,position_label,cr
 VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11)`, platform.ID(), w.AssetID, w.SourceMode, *w.EquipmentSlot, old, newID, simulated, w.ID, now, actor, in.Reason); err != nil {
 		return err
 	}
-	// New baselines for every meter measuring the slot (current accumulated value of that mode).
-	// A replacement installs a NEW part: its usage before installation is 0 unless the order states
-	// otherwise (a used / refurbished part) — recorded explicitly, never left unknown.
-	initial := 0.0
-	if in.InitialUsage != nil {
-		if *in.InitialUsage < 0 {
-			return fmt.Errorf("%w: initialUsage must be ≥ 0", ErrInvalid)
+	// Per-meter independent baselines. For REAL mode, an unknown initialUsage stays NULL (数据不足)
+	// and is NEVER silently coerced to 0!
+	if in.InitialUsage != nil && *in.InitialUsage < 0 {
+		return fmt.Errorf("%w: initialUsage must be ≥ 0", ErrInvalid)
+	}
+	perMeter := map[string]ReplacementMeterBaseline{}
+	for _, mb := range in.MeterBaselines {
+		if mb.InitialUsage != nil && *mb.InitialUsage < 0 {
+			return fmt.Errorf("%w: meter %s initialUsage must be ≥ 0", ErrInvalid, mb.MeterCode)
 		}
-		initial = *in.InitialUsage
+		perMeter[mb.MeterCode] = mb
 	}
 	target := old
 	if newID != nil {
 		target = newID.(string)
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT d.id, COALESCE(s.accumulated,0) FROM meter_definitions d LEFT JOIN meter_states s ON s.meter_id=d.id AND s.source_mode=$3 WHERE d.asset_id=$1 AND d.equipment_slot=$2`, w.AssetID, *w.EquipmentSlot, w.SourceMode)
+	rows, err := tx.QueryContext(ctx, `SELECT d.id, d.meter_code, d.unit, COALESCE(s.accumulated,0) FROM meter_definitions d LEFT JOIN meter_states s ON s.meter_id=d.id AND s.source_mode=$3 WHERE d.asset_id=$1 AND d.equipment_slot=$2`, w.AssetID, *w.EquipmentSlot, w.SourceMode)
 	if err != nil {
 		return err
 	}
 	type b struct {
 		meter string
+		code  string
+		unit  string
 		acc   float64
 	}
 	list := []b{}
 	for rows.Next() {
 		var x b
-		if err = rows.Scan(&x.meter, &x.acc); err != nil {
+		if err = rows.Scan(&x.meter, &x.code, &x.unit, &x.acc); err != nil {
 			rows.Close()
 			return err
 		}
@@ -368,17 +432,31 @@ VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11)`, platform.ID(), w.AssetID, w.
 	}
 	rows.Close()
 	for _, x := range list {
+		var initialVal any
+		if mb, ok := perMeter[x.code]; ok {
+			if mb.Unit != "" && mb.Unit != x.unit {
+				return fmt.Errorf("%w: meter %s baseline unit %s differs from meter unit %s", ErrInvalid, x.code, mb.Unit, x.unit)
+			}
+			if mb.InitialUsage != nil {
+				initialVal = *mb.InitialUsage
+			}
+		} else if in.InitialUsage != nil {
+			initialVal = *in.InitialUsage
+		} else if w.SourceMode != "REAL" {
+			// Retain legacy simulation convenience default of 0 only for SIMULATION/TEST when omitted.
+			initialVal = 0.0
+		}
 		if w.SourceMode != "REAL" {
 			// Simulated replacement: re-base the simulated instance on the same (old) installation row.
 			if _, err = tx.ExecContext(ctx, `INSERT INTO equipment_meter_baselines(id,equipment_installation_id,meter_id,source_mode,baseline_accumulated,initial_usage,baseline_kind,recorded_by,note)
 VALUES($1,$2,$3,$4,$5,$6,'REPLACEMENT',$7,$8) ON CONFLICT (equipment_installation_id,meter_id,source_mode) DO UPDATE SET baseline_accumulated=excluded.baseline_accumulated,initial_usage=excluded.initial_usage,baseline_kind='REPLACEMENT',recorded_by=excluded.recorded_by,recorded_at=now(),note=excluded.note`,
-				platform.ID(), target, x.meter, w.SourceMode, x.acc, initial, actor, "模拟更换（工单 "+w.Code+"）"); err != nil {
+				platform.ID(), target, x.meter, w.SourceMode, x.acc, initialVal, actor, "模拟更换（工单 "+w.Code+"）"); err != nil {
 				return err
 			}
 			continue
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO equipment_meter_baselines(id,equipment_installation_id,meter_id,source_mode,baseline_accumulated,initial_usage,baseline_kind,recorded_by,note) VALUES($1,$2,$3,'REAL',$4,$5,'REPLACEMENT',$6,$7)`,
-			platform.ID(), target, x.meter, x.acc, initial, actor, "更换（工单 "+w.Code+"）"); err != nil {
+			platform.ID(), target, x.meter, x.acc, initialVal, actor, "更换（工单 "+w.Code+"）"); err != nil {
 			return err
 		}
 	}

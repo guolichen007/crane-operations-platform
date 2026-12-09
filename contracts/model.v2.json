@@ -1,0 +1,706 @@
+{
+  "version": 2,
+  "namespace": "crane/v2",
+  "topics": {
+    "presence": {
+      "qos": 1,
+      "direction": "edge-to-cloud",
+      "kinds": [
+        "BIRTH",
+        "LWT",
+        "DEATH"
+      ]
+    },
+    "heartbeat": {
+      "qos": 0,
+      "direction": "edge-to-cloud",
+      "kinds": [
+        "HEARTBEAT"
+      ]
+    },
+    "shadow/reported": {
+      "qos": 1,
+      "direction": "edge-to-cloud",
+      "kinds": [
+        "SNAPSHOT"
+      ]
+    },
+    "telemetry/live": {
+      "qos": 0,
+      "direction": "edge-to-cloud",
+      "kinds": [
+        "LIVE"
+      ]
+    },
+    "meter": {
+      "qos": 1,
+      "direction": "edge-to-cloud",
+      "kinds": [
+        "METER"
+      ]
+    },
+    "alarm": {
+      "qos": 1,
+      "direction": "edge-to-cloud",
+      "kinds": [
+        "ALARM"
+      ]
+    },
+    "event": {
+      "qos": 1,
+      "direction": "edge-to-cloud",
+      "kinds": [
+        "EVENT"
+      ]
+    },
+    "alarm/state": {
+      "qos": 1,
+      "direction": "edge-to-cloud",
+      "kinds": [
+        "ALARM_STATE"
+      ]
+    },
+    "event/ack": {
+      "qos": 1,
+      "direction": "cloud-to-edge",
+      "kinds": [
+        "DATA_ACK"
+      ]
+    },
+    "command/watch/start": {
+      "qos": 1,
+      "direction": "cloud-to-edge",
+      "kinds": [
+        "WATCH_START"
+      ]
+    },
+    "command/watch/renew": {
+      "qos": 1,
+      "direction": "cloud-to-edge",
+      "kinds": [
+        "WATCH_RENEW"
+      ]
+    },
+    "command/watch/stop": {
+      "qos": 1,
+      "direction": "cloud-to-edge",
+      "kinds": [
+        "WATCH_STOP"
+      ]
+    },
+    "command/ack": {
+      "qos": 1,
+      "direction": "edge-to-cloud",
+      "kinds": [
+        "WATCH_ACK"
+      ]
+    }
+  },
+  "envelope": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 2
+    },
+    "messageId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,80}$"
+    },
+    "tenantId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,80}$"
+    },
+    "projectId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,80}$"
+    },
+    "deviceId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,80}$"
+    },
+    "runtimeInstanceId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,80}$"
+    },
+    "bindingRevision": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "configRevision": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "bootId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,80}$"
+    },
+    "bootSeq": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "sequence": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "sentAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "kind": {
+      "type": "string"
+    },
+    "correlationId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{0,80}$"
+    }
+  },
+  "kinds": {
+    "BIRTH": "BirthPayload",
+    "LWT": "DeathPayload",
+    "DEATH": "DeathPayload",
+    "HEARTBEAT": "HeartbeatPayload",
+    "SNAPSHOT": "SnapshotPayload",
+    "LIVE": "LiveTelemetryPayload",
+    "METER": "MeterBatchPayload",
+    "ALARM": "AlarmEventPayload",
+    "EVENT": "AlarmEventPayload",
+    "ALARM_STATE": "AlarmStatePayload",
+    "DATA_ACK": "DataAckPayload",
+    "WATCH_START": "WatchCommandPayload",
+    "WATCH_RENEW": "WatchCommandPayload",
+    "WATCH_STOP": "WatchCommandPayload",
+    "WATCH_ACK": "WatchAckPayload"
+  },
+  "types": {
+    "Observation": {
+      "signalCode": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.-]{1,80}$"
+      },
+      "valueKind": {
+        "type": "string",
+        "enum": [
+          "NUMBER",
+          "ENUM",
+          "BOOL"
+        ]
+      },
+      "numberValue": {
+        "type": "number",
+        "nullable": true
+      },
+      "enumValue": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64,
+        "nullable": true
+      },
+      "boolValue": {
+        "type": "boolean",
+        "nullable": true
+      },
+      "unit": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 24,
+        "nullable": true
+      },
+      "quality": {
+        "type": "string",
+        "enum": [
+          "GOOD",
+          "UNCERTAIN",
+          "BAD",
+          "MISSING"
+        ]
+      },
+      "observedAt": {
+        "type": "string",
+        "format": "date-time",
+        "nullable": true
+      },
+      "sourceTime": {
+        "type": "string",
+        "format": "date-time",
+        "nullable": true
+      },
+      "timeBasis": {
+        "type": "string",
+        "enum": [
+          "SOURCE_TIME",
+          "VERIFIED_READ",
+          "EDGE_RECEIVE",
+          "UNKNOWN"
+        ]
+      }
+    },
+    "BirthPayload": {
+      "edgeHealth": {
+        "type": "string",
+        "enum": [
+          "OK",
+          "DEGRADED",
+          "ERROR",
+          "UNKNOWN"
+        ]
+      },
+      "controllerHealth": {
+        "type": "string",
+        "enum": [
+          "OK",
+          "DEGRADED",
+          "ERROR",
+          "UNKNOWN"
+        ]
+      },
+      "sensorHealth": {
+        "type": "string",
+        "enum": [
+          "OK",
+          "DEGRADED",
+          "ERROR",
+          "UNKNOWN"
+        ]
+      },
+      "softwareVersion": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64
+      },
+      "sourceNamespace": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.:-]{1,80}$"
+      }
+    },
+    "DeathPayload": {
+      "reason": {
+        "type": "string",
+        "enum": [
+          "GRACEFUL",
+          "UNEXPECTED_DISCONNECT",
+          "PAUSED",
+          "REVOKED"
+        ]
+      }
+    },
+    "HeartbeatPayload": {
+      "edgeHealth": {
+        "type": "string",
+        "enum": [
+          "OK",
+          "DEGRADED",
+          "ERROR",
+          "UNKNOWN"
+        ]
+      },
+      "controllerHealth": {
+        "type": "string",
+        "enum": [
+          "OK",
+          "DEGRADED",
+          "ERROR",
+          "UNKNOWN"
+        ]
+      },
+      "sensorHealth": {
+        "type": "string",
+        "enum": [
+          "OK",
+          "DEGRADED",
+          "ERROR",
+          "UNKNOWN"
+        ]
+      },
+      "subscriptionReady": {
+        "type": "boolean"
+      },
+      "lastSourceReadAt": {
+        "type": "string",
+        "format": "date-time",
+        "nullable": true
+      },
+      "sourceReadErrors": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 9007199254740991
+      },
+      "outboxDepth": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 9007199254740991
+      }
+    },
+    "SnapshotPayload": {
+      "sourceNamespace": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.:-]{1,80}$"
+      },
+      "sourceEpoch": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.-]{1,80}$"
+      },
+      "observations": {
+        "type": "array",
+        "maxItems": 128,
+        "items": {
+          "ref": "Observation"
+        }
+      }
+    },
+    "LiveTelemetryPayload": {
+      "leaseId": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]{1,80}$"
+      },
+      "generation": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9007199254740991
+      },
+      "sourceNamespace": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.:-]{1,80}$"
+      },
+      "sourceEpoch": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.-]{1,80}$"
+      },
+      "observations": {
+        "type": "array",
+        "maxItems": 128,
+        "items": {
+          "ref": "Observation"
+        }
+      }
+    },
+    "MeterSampleV2": {
+      "meterCode": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.-]{1,120}$"
+      },
+      "pointCode": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.-]{1,80}$"
+      },
+      "metric": {
+        "type": "string",
+        "enum": [
+          "cycles",
+          "hours",
+          "mechanism_running_hours",
+          "daily_auto_hours",
+          "production_tonnes",
+          "daily_job_count",
+          "state"
+        ]
+      },
+      "factId": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.:-]{1,120}$"
+      },
+      "sourceSeq": {
+        "type": "string",
+        "pattern": "^[0-9]{1,30}$",
+        "nullable": true
+      },
+      "counterEpoch": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.-]{1,80}$",
+        "nullable": true
+      },
+      "observedAt": {
+        "type": "string",
+        "format": "date-time",
+        "nullable": true
+      },
+      "timeBasis": {
+        "type": "string",
+        "enum": [
+          "SOURCE_TIME",
+          "VERIFIED_READ",
+          "EDGE_RECEIVE",
+          "UNKNOWN"
+        ]
+      },
+      "unit": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 24
+      },
+      "quality": {
+        "type": "string",
+        "enum": [
+          "GOOD",
+          "UNCERTAIN",
+          "BAD",
+          "MISSING"
+        ]
+      },
+      "value": {
+        "type": "string",
+        "pattern": "^(0|[1-9][0-9]{0,19})(\\.[0-9]{1,6})?$",
+        "nullable": true
+      },
+      "businessDate": {
+        "type": "string",
+        "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+        "nullable": true
+      },
+      "revision": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9007199254740991,
+        "nullable": true
+      },
+      "finality": {
+        "type": "string",
+        "enum": [
+          "PROVISIONAL",
+          "FINAL"
+        ],
+        "nullable": true
+      }
+    },
+    "MeterBatchPayload": {
+      "sourceNamespace": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.:-]{1,80}$"
+      },
+      "sourceEpoch": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.-]{1,80}$"
+      },
+      "samples": {
+        "type": "array",
+        "maxItems": 64,
+        "items": {
+          "ref": "MeterSampleV2"
+        }
+      }
+    },
+    "AlarmEventPayload": {
+      "sourceNamespace": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.:-]{1,80}$"
+      },
+      "sourceEpoch": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.-]{1,80}$"
+      },
+      "factId": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.:-]{1,120}$"
+      },
+      "sourceSeq": {
+        "type": "string",
+        "pattern": "^[0-9]{1,30}$",
+        "nullable": true
+      },
+      "occurredAt": {
+        "type": "string",
+        "format": "date-time",
+        "nullable": true
+      },
+      "timeBasis": {
+        "type": "string",
+        "enum": [
+          "SOURCE_TIME",
+          "VERIFIED_READ",
+          "EDGE_RECEIVE",
+          "UNKNOWN"
+        ]
+      },
+      "conditionKey": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.:-]{1,120}$"
+      },
+      "instanceId": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.:-]{1,120}$"
+      },
+      "eventType": {
+        "type": "string",
+        "enum": [
+          "OCCURRED",
+          "CLEARED",
+          "INFORMATION"
+        ]
+      },
+      "severity": {
+        "type": "string",
+        "enum": [
+          "INFO",
+          "WARNING",
+          "CRITICAL"
+        ]
+      },
+      "code": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.:-]{1,80}$"
+      },
+      "text": {
+        "type": "string",
+        "minLength": 0,
+        "maxLength": 240
+      }
+    },
+    "ActiveCondition": {
+      "conditionKey": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.:-]{1,120}$"
+      },
+      "instanceId": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.:-]{1,120}$"
+      },
+      "severity": {
+        "type": "string",
+        "enum": [
+          "INFO",
+          "WARNING",
+          "CRITICAL"
+        ]
+      },
+      "code": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.:-]{1,80}$"
+      },
+      "text": {
+        "type": "string",
+        "minLength": 0,
+        "maxLength": 240
+      },
+      "occurredAt": {
+        "type": "string",
+        "format": "date-time",
+        "nullable": true
+      },
+      "timeBasis": {
+        "type": "string",
+        "enum": [
+          "SOURCE_TIME",
+          "VERIFIED_READ",
+          "EDGE_RECEIVE",
+          "UNKNOWN"
+        ]
+      }
+    },
+    "AlarmStatePayload": {
+      "sourceNamespace": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.:-]{1,80}$"
+      },
+      "sourceEpoch": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.-]{1,80}$"
+      },
+      "complete": {
+        "type": "boolean"
+      },
+      "scope": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.:-]{1,80}$"
+      },
+      "snapshotId": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.:-]{1,120}$"
+      },
+      "asOf": {
+        "type": "string",
+        "format": "date-time"
+      },
+      "throughCursor": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.:-]{0,120}$",
+        "nullable": true
+      },
+      "activeConditions": {
+        "type": "array",
+        "maxItems": 128,
+        "items": {
+          "ref": "ActiveCondition"
+        }
+      }
+    },
+    "DataAckPayload": {
+      "sourceMessageId": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]{1,80}$"
+      },
+      "sourcePayloadDigest": {
+        "type": "string",
+        "pattern": "^[a-f0-9]{64}$"
+      },
+      "result": {
+        "type": "string",
+        "enum": [
+          "STORED",
+          "REJECTED",
+          "RETRY"
+        ]
+      },
+      "code": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.-]{1,64}$"
+      },
+      "duplicate": {
+        "type": "boolean"
+      }
+    },
+    "WatchCommandPayload": {
+      "leaseId": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]{1,80}$"
+      },
+      "generation": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9007199254740991
+      },
+      "ttlSeconds": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 600
+      },
+      "telemetryHz": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 2
+      },
+      "expiresAt": {
+        "type": "string",
+        "format": "date-time"
+      }
+    },
+    "WatchAckPayload": {
+      "commandId": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]{1,80}$"
+      },
+      "leaseId": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]{1,80}$"
+      },
+      "generation": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9007199254740991
+      },
+      "result": {
+        "type": "string",
+        "enum": [
+          "APPLIED",
+          "IGNORED_STALE",
+          "REJECTED"
+        ]
+      },
+      "appliedAt": {
+        "type": "string",
+        "format": "date-time"
+      }
+    }
+  }
+}

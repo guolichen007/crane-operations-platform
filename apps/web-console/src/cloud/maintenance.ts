@@ -61,6 +61,7 @@ export const listReadings = (id: string, meter: string) => api<ReadingView[]>(`$
 export const listRules = (id: string) => api<RuleView[]>(`${a(id)}/maintenance-rules`);
 export const listAlerts = (id: string) => api<AlertView[]>(`${a(id)}/maintenance-alerts`);
 export const listWorkOrders = (id: string) => api<WorkOrder[]>(`${a(id)}/work-orders`);
+export const getWorkOrder = (id: string) => api<WorkOrder>(`work-orders/${encodeURIComponent(id)}`);
 export const listHistory = (id: string) => api<HistoryEntry[]>(`${a(id)}/maintenance-history`);
 export const getCenter = () => api<Center>('maintenance/center');
 export const createWorkOrder = (alertId: string) => api<WorkOrder>(`maintenance-alerts/${encodeURIComponent(alertId)}/work-order`, { method: 'POST' });
@@ -103,6 +104,58 @@ export const setStatutoryInspection = (id: string, version: number, body: { useR
   api<void>(`${a(id)}/statutory-inspection`, { method: 'POST', body, ifMatch: version });
 export const confirmCounterReset = (id: string, meter: string, body: { sourceMode: SourceMode; reason: string }) =>
   api<void>(`${a(id)}/meters/${encodeURIComponent(meter)}/counter-reset`, { method: 'POST', body });
+
+// ---------------------------------------------------------------------------------------------
+// R-F01 F3 — REAL commissioning & isolated diagnostic observations (read-only)
+// ---------------------------------------------------------------------------------------------
+export type CapabilityActivation = {
+  runtimeId: string; capabilityKey: string; state: 'NOT_VERIFIED' | 'DIAGNOSTIC' | 'ACTIVE' | 'PAUSED';
+  bindingRevision: number; configRevision: number; effectiveFrom: string | null; evidenceRef: string;
+  decidedBy: string | null; decidedAt: string | null; rowVersion: number; updatedAt: string;
+};
+export type CommissioningRecord = {
+  runtimeId: string; assetId: string; projectId: string;
+  state: 'DRAFT' | 'PREPARED' | 'APPROVED' | 'DIAGNOSTIC' | 'PAUSED' | 'REVOKED';
+  protocolVersion: number; runtimeInstanceId: string; sourceNamespace: string;
+  bindingRevision: number; configRevision: number; configSha256: string; syntheticFixture: boolean;
+  approvedBy: string | null; approvedAt: string | null; evidenceRef: string; pauseReason: string;
+  rowVersion: number; updatedAt: string; capabilities: CapabilityActivation[];
+};
+export type DiagnosticConnection = {
+  connectivity: 'ONLINE' | 'OFFLINE' | 'UNKNOWN'; edgeHealth: string; controllerHealth: string; sensorHealth: string;
+  subscriptionReady: boolean; lastSourceReadAt: string | null; sourceReadErrors: number; outboxDepth: number;
+  softwareVersion: string; lastBirthAt: string | null; lastHeartbeatAt: string | null; lastSeenAt: string | null;
+  disconnectedAt: string | null; disconnectReason: string;
+};
+export type DiagnosticSignal = {
+  signalCode: string; valueKind: 'NUMBER' | 'ENUM' | 'BOOL'; numberValue: number | null; enumValue: string | null;
+  boolValue: boolean | null; unit: string | null; quality: 'GOOD' | 'UNCERTAIN' | 'BAD' | 'MISSING';
+  freshness: 'FRESH' | 'STALE' | 'MISSING' | 'UNKNOWN'; observedAt: string | null; sourceTime: string | null;
+  timeBasis: string; receivedAt: string;
+};
+export type AssetDiagnostics = {
+  assetId: string; domain: string; commissioning: CommissioningRecord | null;
+  connection: DiagnosticConnection | null; observations: DiagnosticSignal[]; evaluatedAt: string;
+};
+export const getAssetCommissioning = (id: string) => api<{ assetId: string; items: CommissioningRecord[] }>(`${a(id)}/commissioning`);
+export const getAssetDiagnostics = (id: string) => api<AssetDiagnostics>(`${a(id)}/diagnostics`);
+export const listDiagnosticHistory = (id: string, query?: { signalCode?: string; from?: string; to?: string; cursor?: string; limit?: number }) =>
+  api<{ items: DiagnosticSignal[]; nextCursor: string | null }>(`${a(id)}/diagnostics/history`, { query });
+
+// ---------------------------------------------------------------------------------------------
+// R-F01 F5 — Server-side filtered & cursor-paginated alarm instances + authorized human ACK
+// ---------------------------------------------------------------------------------------------
+export type AlarmInstanceView = {
+  id: string; projectId: string; assetId: string; runtimeId: string; sourceMode: SourceMode;
+  sourceNamespace: string; conditionKey: string; instanceId: string; severity: 'INFO' | 'WARNING' | 'CRITICAL';
+  code: string; text: string; state: 'ACTIVE' | 'CLEARED'; occurredAt: string | null; clearedAt: string | null;
+  clearedTimeKnown: boolean; ackState: 'UNACKED' | 'ACKED'; ackedBy: string | null; ackedAt: string | null;
+  ackNote: string; rowVersion: number; updatedAt: string;
+};
+export const listAlarmInstances = (query?: { assetId?: string; state?: string; severity?: string; sourceMode?: string; cursor?: string; limit?: number }) =>
+  api<{ items: AlarmInstanceView[]; nextCursor: string | null }>('alarm-instances', { query });
+export const ackAlarmInstance = (id: string, version: number, note: string) =>
+  api<AlarmInstanceView>(`alarm-instances/${encodeURIComponent(id)}/ack`, { method: 'POST', body: { note }, ifMatch: version });
 
 export const GAP_TEXT: Record<string, string> = { TIME: '日期条件数据不足', METER: '计量条件数据不足' };
 export { GAP_ZH };

@@ -113,6 +113,33 @@ paths['/api/v1/assets/{id}/installation-history'].get.parameters.push(
   { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 100, default: 50 } },
   { name: 'offset', in: 'query', required: false, schema: { type: 'integer', minimum: 0, default: 0 } },
 );
+// R-F01 F3: read-only REAL commissioning & isolated diagnostic observations (project-scoped CapRead).
+add('/api/v1/assets/{id}/commissioning', 'get', 'getAssetCommissioning', { type: 'object' });
+add('/api/v1/assets/{id}/diagnostics', 'get', 'getAssetDiagnostics', { type: 'object' });
+add('/api/v1/assets/{id}/diagnostics/history', 'get', 'listAssetDiagnosticHistory', { type: 'object' });
+paths['/api/v1/assets/{id}/diagnostics/history'].get.parameters.push(
+  { name: 'signalCode', in: 'query', required: false, schema: { type: 'string', maxLength: 80 } },
+  { name: 'from', in: 'query', required: false, schema: { type: 'string', format: 'date-time' } },
+  { name: 'to', in: 'query', required: false, schema: { type: 'string', format: 'date-time' } },
+  { name: 'cursor', in: 'query', required: false, schema: { type: 'string', maxLength: 128 } },
+  { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 200, default: 50 } },
+);
+// R-F01 F5: server-side filtered & cursor-paginated alarm instances and optimistic-locked ACK.
+add('/api/v1/alarm-instances', 'get', 'listAlarmInstances', { type: 'object' });
+paths['/api/v1/alarm-instances'].get.parameters.push(
+  { name: 'assetId', in: 'query', required: false, schema: { type: 'string', maxLength: 80 } },
+  { name: 'state', in: 'query', required: false, schema: { type: 'string', enum: ['ACTIVE', 'CLEARED'] } },
+  { name: 'severity', in: 'query', required: false, schema: { type: 'string', enum: ['INFO', 'WARNING', 'CRITICAL'] } },
+  { name: 'sourceMode', in: 'query', required: false, schema: { type: 'string', enum: ['REAL', 'SIMULATION', 'TEST'] } },
+  { name: 'from', in: 'query', required: false, schema: { type: 'string', format: 'date-time' } },
+  { name: 'to', in: 'query', required: false, schema: { type: 'string', format: 'date-time' } },
+  { name: 'cursor', in: 'query', required: false, schema: { type: 'string', maxLength: 160 } },
+  { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 200, default: 50 } },
+);
+add('/api/v1/alarm-instances/{id}/ack', 'post', 'acknowledgeAlarmInstance', { type: 'object' });
+paths['/api/v1/alarm-instances/{id}/ack'].post.parameters.push(
+  { name: 'If-Match', in: 'header', required: true, schema: { type: 'string' } },
+);
 add('/api/v1/projects/{projectId}/locations', 'get', 'listLocations', { type: 'array', items: assetLocation });
 add('/api/v1/projects/{projectId}/locations', 'post', 'createLocation', assetLocation, '201');
 add('/api/v1/locations/{id}', 'get', 'getLocation', assetLocation);

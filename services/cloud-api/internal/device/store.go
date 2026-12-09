@@ -13,14 +13,20 @@ import (
 )
 
 type Store struct {
-	DB     *sql.DB
-	mu     sync.RWMutex
-	cache  map[string]contract.Shadow
-	sample map[string]time.Time
+	DB       *sql.DB
+	mu       sync.RWMutex
+	cache    map[string]contract.Shadow
+	sample   map[string]time.Time
+	devLocks map[string]*sync.Mutex
 }
 
 func New(ctx context.Context, db *sql.DB) (*Store, error) {
-	s := &Store{DB: db, cache: map[string]contract.Shadow{}, sample: map[string]time.Time{}}
+	s := &Store{
+		DB:       db,
+		cache:    map[string]contract.Shadow{},
+		sample:   map[string]time.Time{},
+		devLocks: map[string]*sync.Mutex{},
+	}
 	rows, e := db.QueryContext(ctx, "SELECT payload_json FROM device_shadow")
 	if e != nil {
 		return nil, e
@@ -39,12 +45,25 @@ func New(ctx context.Context, db *sql.DB) (*Store, error) {
 	}
 	return s, rows.Err()
 }
+
+func (s *Store) deviceMutex(id string) *sync.Mutex {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.devLocks[id]
+	if !ok {
+		m = &sync.Mutex{}
+		s.devLocks[id] = m
+	}
+	return m
+}
+
 func (s *Store) Get(id string) (contract.Shadow, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	v, ok := s.cache[id]
 	return v, ok
 }
+
 func (s *Store) List() []contract.Shadow {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -54,10 +73,18 @@ func (s *Store) List() []contract.Shadow {
 	}
 	return v
 }
+
+// Apply serializes updates per device instead of holding a global store lock across DB I/O.
 func (s *Store) Apply(ctx context.Context, m contract.Envelope) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	dmu := s.deviceMutex(m.DeviceId)
+	dmu.Lock()
+	defer dmu.Unlock()
+
+	s.mu.RLock()
 	old := s.cache[m.DeviceId]
+	lastSample := s.sample[m.DeviceId]
+	s.mu.RUnlock()
+
 	next, accepted := shadoworder.Merge(old, m, time.Now().UTC())
 	if !accepted {
 		return false, nil
@@ -96,13 +123,9 @@ func (s *Store) Apply(ctx context.Context, m contract.Envelope) (bool, error) {
 			return false, e
 		}
 	}
-	if m.Kind == "LIVE" && time.Since(s.sample[m.DeviceId]) >= telemetry.SampleInterval {
+	writeSample := m.Kind == "LIVE" && time.Since(lastSample) >= telemetry.SampleInterval
+	if writeSample {
 		payload, _ := json.Marshal(m)
-		// Persist raw time-quality inputs from the V1 envelope. sampled_at stays
-		// the shadow-update time (backward compatible); source_sent_at is the
-		// edge clock, cloud_received_at is the Cloud receive time. Quality
-		// evaluation (gap/clock-skew) is B6, so quality_state and quality_flags
-		// stay NULL here — never a fabricated GOOD.
 		received := time.Now().UTC()
 		if _, e = tx.ExecContext(ctx, "INSERT INTO telemetry_samples(device_id,sampled_at,payload_json,source_sent_at,cloud_received_at,boot_id,boot_seq,sequence,late_arrival) VALUES($1,$2,$3,$4,$5,$6,$7,$8,($5::timestamptz-$4::timestamptz))", m.DeviceId, next.UpdatedAt, payload, m.SentAt, received, m.BootId, m.BootSeq, m.Sequence); e != nil {
 			return false, e
@@ -111,10 +134,12 @@ func (s *Store) Apply(ctx context.Context, m contract.Envelope) (bool, error) {
 	if e = tx.Commit(); e != nil {
 		return false, e
 	}
-	if m.Kind == "LIVE" && time.Since(s.sample[m.DeviceId]) >= telemetry.SampleInterval {
+	s.mu.Lock()
+	if writeSample {
 		s.sample[m.DeviceId] = time.Now()
 	}
 	s.cache[m.DeviceId] = next
+	s.mu.Unlock()
 	return true, nil
 }
 

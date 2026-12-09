@@ -169,6 +169,19 @@ func (b *Broker) Publish(ctx context.Context, m contract.Envelope, suffix string
 	_, e = b.CM.Publish(ctx, &paho.Publish{Topic: topic, QoS: contract.Topics[suffix], Retain: suffix == "shadow/reported", Payload: payload, Properties: properties})
 	return e
 }
+
+// PublishRaw publishes an already-validated raw V2 MQTT payload without re-marshalling.
+func (b *Broker) PublishRaw(ctx context.Context, topic string, qos byte, retain bool, payload []byte) error {
+	pubCtx, cancel := context.WithTimeout(ctx, Timeout())
+	defer cancel()
+	_, err := b.CM.Publish(pubCtx, &paho.Publish{
+		Topic:   topic,
+		QoS:     qos,
+		Retain:  retain,
+		Payload: payload,
+	})
+	return err
+}
 func PublishProperties(m contract.Envelope, now time.Time) (*paho.PublishProperties, error) {
 	if m.Kind != "WATCH_START" && m.Kind != "WATCH_RENEW" && m.Kind != "WATCH_STOP" {
 		return nil, nil

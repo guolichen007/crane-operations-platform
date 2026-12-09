@@ -66,6 +66,7 @@ var meterIssueText = map[string]string{
 	"PENDING_DECREASE":  "计数值低于可信累计，等待恢复或管理员确认复位",
 	"UNCONFIRMED_POINT": "点位或计量定义未经现场确认，不能作为真实寿命依据",
 	"NO_BASELINE":       "缺少初始计量基准（初始使用量未知）",
+	"FUTURE_CLOCK":      "计量采样时间超前于服务器时间容差，不可作为可信维护依据",
 }
 
 // Evaluate computes the schedule of a rule (pure). anchorAt / anchorMeter are the cycle start
@@ -334,7 +335,7 @@ func anchor(ctx context.Context, q interface {
 	cycle = 1
 	var completed sql.NullTime
 	var lastCycle sql.NullInt64
-	if err = q.QueryRowContext(ctx, `SELECT completed_at, cycle_no FROM maintenance_work_orders WHERE rule_id=$1 AND source_mode=$2 AND status='COMPLETED' ORDER BY cycle_no DESC LIMIT 1`, r.ID, mode).Scan(&completed, &lastCycle); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if err = q.QueryRowContext(ctx, `SELECT completed_at, cycle_no FROM maintenance_work_orders WHERE rule_id=$1 AND source_mode=$2 AND status='COMPLETED' AND satisfies_obligation ORDER BY cycle_no DESC LIMIT 1`, r.ID, mode).Scan(&completed, &lastCycle); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return
 	}
 	err = nil
@@ -466,6 +467,8 @@ FROM meter_definitions d JOIN telemetry_points p ON p.id=d.point_id LEFT JOIN me
 		return current, MeterEvidence{Issue: "PENDING_DECREASE"}, nil
 	case quality.String != "GOOD":
 		return current, MeterEvidence{Issue: "QUALITY"}, nil
+	case sampled.Time.After(now.Add(V2FutureSkewTolerance)):
+		return current, MeterEvidence{Issue: "FUTURE_CLOCK"}, nil
 	case now.Sub(sampled.Time) > MeterTrustStale:
 		return current, MeterEvidence{Issue: "STALE"}, nil
 	}

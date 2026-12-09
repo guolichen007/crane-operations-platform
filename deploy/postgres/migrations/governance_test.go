@@ -365,3 +365,24 @@ func TestMigration15To16TrustAndReadinessAreAdditive(t *testing.T) {
 		t.Fatal("00016 down must refuse")
 	}
 }
+
+func TestMigration16To17CommissioningAndDiagnosticsAreAdditive(t *testing.T) {
+	db := openIsolated(t)
+	setupGoose(t)
+	ctx := context.Background()
+	if err := goose.UpToContext(ctx, db, ".", 16); err != nil {
+		t.Fatal(err)
+	}
+	if err := goose.UpToContext(ctx, db, ".", 17); err != nil {
+		t.Fatalf("16 -> 17: %v", err)
+	}
+	for _, tbl := range []string{"runtime_commissioning", "runtime_capability_activation", "runtime_connection_state", "runtime_diagnostic_latest", "runtime_diagnostic_observations"} {
+		var exists bool
+		if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_name=$1)`, tbl).Scan(&exists); err != nil || !exists {
+			t.Fatalf("table %s missing after 00017: %v", tbl, err)
+		}
+	}
+	if err := goose.DownContext(ctx, db, "."); err == nil {
+		t.Fatal("00017 down must refuse")
+	}
+}

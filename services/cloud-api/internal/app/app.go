@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	contract "github.com/guolichen007/crane-operations-platform/contracts/go"
+	contractv2 "github.com/guolichen007/crane-operations-platform/contracts/go/v2"
 	"github.com/guolichen007/crane-operations-platform/deploy/postgres/migrations"
 	"github.com/guolichen007/crane-operations-platform/internal/geo"
 	"github.com/guolichen007/crane-operations-platform/internal/metering"
 	"github.com/guolichen007/crane-operations-platform/internal/operations"
 	"github.com/guolichen007/crane-operations-platform/services/cloud-api/internal/alarm"
+	"github.com/guolichen007/crane-operations-platform/services/cloud-api/internal/v2ingest"
 	"log/slog"
+	"strings"
 
 	"github.com/guolichen007/crane-operations-platform/internal/fleet"
 	"github.com/guolichen007/crane-operations-platform/internal/inventory"
@@ -231,6 +234,13 @@ func startRuntime(ctx context.Context, c platform.Config, db *sql.DB, manifest c
 	rt := &runtimeLoop{}
 	mqttMessages, dbErrors, eventAcks, mqttUp := &rt.mqttMessages, &rt.dbErrors, &rt.eventAcks, &rt.mqttUp
 	ackQueue := make(chan contract.Envelope, 256)
+	type v2AckMsg struct {
+		topic   string
+		payload []byte
+		device  string
+		msgID   string
+	}
+	v2AckQueue := make(chan v2AckMsg, 256)
 	// R9 B4: maintenance schedules are re-evaluated after new meter data (debounced per asset)
 	// and once a minute for calendar progress (offline devices keep progressing).
 	evaluate := make(chan string, 64)
@@ -239,40 +249,136 @@ func startRuntime(ctx context.Context, c platform.Config, db *sql.DB, manifest c
 	reconcileAll := make(chan struct{}, 1)
 	cloudBoot := platform.ID()
 	var cloudSequence atomic.Int64
-	broker, e := platform.Connect(ctx, c, "cloud-api", fleet.Subscriptions(manifest), nil, func(topic string, b []byte, _ time.Duration) error {
+	allSubs := append(fleet.Subscriptions(manifest), fleet.SubscriptionsV2(manifest)...)
+	broker, e := platform.Connect(ctx, c, "cloud-api", allSubs, nil, func(topic string, b []byte, _ time.Duration) error {
 		mqttMessages.Add(1)
+		if strings.HasPrefix(topic, "crane/v2/") {
+			env2, err := contractv2.Decode(topic, b)
+			if err != nil {
+				logger.Warn("invalid V2 MQTT envelope", "event", "v2_message_rejected", "reason", err.Error())
+				return nil
+			}
+			callCtx, done := context.WithTimeout(ctx, 5*time.Second)
+			defer done()
+			var res v2ingest.IngestResult
+			switch env2.Kind {
+			case "BIRTH", "LWT", "DEATH":
+				res, err = v2ingest.HandlePresence(callCtx, db, env2, time.Now().UTC())
+			case "HEARTBEAT":
+				res, err = v2ingest.HandleHeartbeat(callCtx, db, env2, time.Now().UTC())
+			case "SNAPSHOT", "LIVE":
+				res, err = v2ingest.HandleSnapshot(callCtx, db, env2, v2ingest.Config{}, time.Now().UTC())
+			case "METER":
+				mres, merr := metering.IngestV2Meter(callCtx, db, env2, b, time.Now().UTC())
+				if merr != nil && mres.Ack.Result == "RETRY" {
+					dbErrors.Add(1)
+					logger.Error("V2 METER transient failure; ACK withheld", "event", "v2_meter_retry", "deviceId", env2.DeviceId, "messageId", env2.MessageId)
+					return merr
+				}
+				if mres.Ack.Result == "STORED" && mres.Stored > 0 && mres.AssetID != "" {
+					meterBatches.Add(1)
+					select {
+					case evaluate <- mres.AssetID:
+					default:
+					}
+				}
+				if ackTopic, tErr := contractv2.Topic(env2.TenantId, env2.ProjectId, env2.DeviceId, "event/ack"); tErr == nil {
+					if ackEnv, aErr := contractv2.WithPayload(contractv2.Envelope{
+						SchemaVersion: 2, MessageId: platform.ID(), TenantId: env2.TenantId, ProjectId: env2.ProjectId, DeviceId: env2.DeviceId,
+						RuntimeInstanceId: env2.RuntimeInstanceId, BindingRevision: env2.BindingRevision, ConfigRevision: env2.ConfigRevision,
+						BootId: cloudBoot, BootSeq: 1, Sequence: cloudSequence.Add(1), SentAt: time.Now().UTC(), Kind: "DATA_ACK", CorrelationId: env2.MessageId,
+					}, mres.Ack); aErr == nil {
+						if ackRaw, mErr := json.Marshal(ackEnv); mErr == nil {
+							select {
+							case v2AckQueue <- v2AckMsg{topic: ackTopic, payload: ackRaw, device: env2.DeviceId, msgID: env2.MessageId}:
+							default:
+								logger.Warn("V2 DATA_ACK queue full; Edge retains outbox", "event", "v2_ack_queue_full", "deviceId", env2.DeviceId)
+							}
+						}
+					}
+				}
+				return nil
+			case "ALARM", "EVENT", "ALARM_STATE":
+				var ares alarm.V2AlarmResult
+				var aerr error
+				if env2.Kind == "ALARM_STATE" {
+					ares, aerr = alarm.ReconcileV2AlarmState(callCtx, db, env2, b, time.Now().UTC())
+				} else {
+					ares, aerr = alarm.IngestV2AlarmEvent(callCtx, db, env2, b, time.Now().UTC())
+				}
+				if aerr != nil && ares.Ack.Result == "RETRY" {
+					dbErrors.Add(1)
+					logger.Error("V2 alarm transient failure; ACK withheld", "event", "v2_alarm_retry", "deviceId", env2.DeviceId, "messageId", env2.MessageId)
+					return aerr
+				}
+				if ackTopic, tErr := contractv2.Topic(env2.TenantId, env2.ProjectId, env2.DeviceId, "event/ack"); tErr == nil {
+					if ackEnv, aErr := contractv2.WithPayload(contractv2.Envelope{
+						SchemaVersion: 2, MessageId: platform.ID(), TenantId: env2.TenantId, ProjectId: env2.ProjectId, DeviceId: env2.DeviceId,
+						RuntimeInstanceId: env2.RuntimeInstanceId, BindingRevision: env2.BindingRevision, ConfigRevision: env2.ConfigRevision,
+						BootId: cloudBoot, BootSeq: 1, Sequence: cloudSequence.Add(1), SentAt: time.Now().UTC(), Kind: "DATA_ACK", CorrelationId: env2.MessageId,
+					}, ares.Ack); aErr == nil {
+						if ackRaw, mErr := json.Marshal(ackEnv); mErr == nil {
+							select {
+							case v2AckQueue <- v2AckMsg{topic: ackTopic, payload: ackRaw, device: env2.DeviceId, msgID: env2.MessageId}:
+							default:
+								logger.Warn("V2 DATA_ACK queue full; Edge retains outbox", "event", "v2_ack_queue_full", "deviceId", env2.DeviceId)
+							}
+						}
+					}
+				}
+				return nil
+			default:
+				logger.Warn("unsupported V2 kind in current handler", "event", "v2_kind_ignored", "kind", env2.Kind, "deviceId", env2.DeviceId)
+				return nil
+			}
+			if err != nil {
+				if res.Code == "UNAUTHORIZED" || res.Code == "NAMESPACE_MISMATCH" || res.Code == "BAD_PAYLOAD" {
+					logger.Warn("V2 message refused", "event", "v2_message_refused", "deviceId", env2.DeviceId, "kind", env2.Kind, "code", res.Code)
+					return nil
+				}
+				dbErrors.Add(1)
+				logger.Error("V2 persistence failed; protocol ACK withheld", "event", "v2_db_failed", "deviceId", env2.DeviceId, "messageId", env2.MessageId)
+				return err
+			}
+			return nil
+		}
 		m, err := contract.Decode(topic, b)
 		if err != nil || !fleet.Allows(manifest, m) {
 			logger.Warn("invalid MQTT envelope", "event", "message_rejected")
 			return nil
 		}
-		for {
+		for attempt := 0; attempt < 3; attempt++ {
 			err = nil
+			refused := false
 			callCtx, done := context.WithTimeout(ctx, 5*time.Second)
 			switch m.Kind {
 			case "ALARM", "EVENT", "METER":
 				if m.Kind == "METER" {
-					// R9 B3: one transaction per batch; a refused batch (unbound runtime, mode
-					// mismatch) is acknowledged as handled and logged (never retried forever), a
-					// database error withholds the ACK so the Edge keeps it in its spool.
+					// R-F01 F1/F3 fix: refused or unrecognized V1 METER batches MUST NEVER return STORED.
 					var r metering.Result
 					r, err = metering.Ingest(callCtx, db, m)
 					if errors.Is(err, metering.ErrNotBound) || errors.Is(err, metering.ErrModeMismatch) {
-						logger.Warn("meter batch refused", "event", "meter_rejected", "deviceId", m.DeviceId, "messageId", m.MessageId, "reason", err.Error())
+						logger.Warn("meter batch refused; STORED ACK withheld", "event", "meter_rejected", "deviceId", m.DeviceId, "messageId", m.MessageId, "reason", err.Error())
 						err = nil
+						refused = true
 					} else if err == nil {
-						meterBatches.Add(1)
-						if r.Stored > 0 {
-							select {
-							case evaluate <- r.AssetID:
-							default:
+						if r.Stored == 0 && r.Duplicates == 0 && r.Faults == 0 && r.Unknown > 0 {
+							logger.Warn("meter batch contained only unrecognized samples; STORED ACK withheld", "event", "meter_unrecognized", "deviceId", m.DeviceId, "messageId", m.MessageId, "unknown", r.Unknown)
+							refused = true
+						} else {
+							meterBatches.Add(1)
+							if r.Stored > 0 {
+								select {
+								case evaluate <- r.AssetID:
+								default:
+								}
 							}
 						}
 					}
 				} else {
 					err = alarm.Record(callCtx, db, m)
 				}
-				if err == nil {
+				if err == nil && !refused {
 					ack := contract.WithPayload(contract.Envelope{SchemaVersion: 1, MessageId: platform.ID(), TenantId: m.TenantId, ProjectId: m.ProjectId, DeviceId: m.DeviceId, BootId: cloudBoot, BootSeq: 1, Sequence: cloudSequence.Add(1), SentAt: time.Now().UTC(), Kind: "EVENT_STORED_ACK", CorrelationId: m.MessageId}, contract.EventStoredAckPayload{SourceMessageId: m.MessageId, Result: "STORED"})
 					select {
 					case ackQueue <- ack:
@@ -318,6 +424,7 @@ func startRuntime(ctx context.Context, c platform.Config, db *sql.DB, manifest c
 			case <-time.After(time.Second):
 			}
 		}
+		return err
 	}, func() {
 		mqttUp.Store(true)
 		select {
@@ -329,6 +436,21 @@ func startRuntime(ctx context.Context, c platform.Config, db *sql.DB, manifest c
 		return nil, e
 	}
 	rt.broker = broker
+	// Dedicated V2 DATA_ACK publisher goroutine decoupled from WATCH ticks.
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case ack := <-v2AckQueue:
+				if err := broker.PublishRaw(ctx, ack.topic, 1, false, ack.payload); err == nil {
+					eventAcks.Add(1)
+				} else {
+					logger.Warn("V2 DATA_ACK unsent; Edge retains outbox", "event", "v2_ack_unsent", "deviceId", ack.device, "messageId", ack.msgID)
+				}
+			}
+		}
+	}()
 	go func() {
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()

@@ -1,0 +1,2778 @@
+{
+  "asyncapi": "3.0.0",
+  "info": {
+    "title": "Crane Edge MQTT V2",
+    "version": "2.0.0-rc.r-f01"
+  },
+  "servers": {
+    "dev": {
+      "host": "mosquitto:8883",
+      "protocol": "mqtts",
+      "protocolVersion": "5",
+      "security": [
+        {
+          "$ref": "#/components/securitySchemes/deviceCertificate"
+        }
+      ]
+    }
+  },
+  "channels": {
+    "channel0": {
+      "address": "crane/v2/{tenantId}/{projectId}/{deviceId}/presence",
+      "parameters": {
+        "tenantId": {},
+        "projectId": {},
+        "deviceId": {}
+      },
+      "messages": {
+        "BIRTH": {
+          "$ref": "#/components/messages/BIRTH"
+        },
+        "LWT": {
+          "$ref": "#/components/messages/LWT"
+        },
+        "DEATH": {
+          "$ref": "#/components/messages/DEATH"
+        }
+      },
+      "x-direction": "edge-to-cloud"
+    },
+    "channel1": {
+      "address": "crane/v2/{tenantId}/{projectId}/{deviceId}/heartbeat",
+      "parameters": {
+        "tenantId": {},
+        "projectId": {},
+        "deviceId": {}
+      },
+      "messages": {
+        "HEARTBEAT": {
+          "$ref": "#/components/messages/HEARTBEAT"
+        }
+      },
+      "x-direction": "edge-to-cloud"
+    },
+    "channel2": {
+      "address": "crane/v2/{tenantId}/{projectId}/{deviceId}/shadow/reported",
+      "parameters": {
+        "tenantId": {},
+        "projectId": {},
+        "deviceId": {}
+      },
+      "messages": {
+        "SNAPSHOT": {
+          "$ref": "#/components/messages/SNAPSHOT"
+        }
+      },
+      "x-direction": "edge-to-cloud"
+    },
+    "channel3": {
+      "address": "crane/v2/{tenantId}/{projectId}/{deviceId}/telemetry/live",
+      "parameters": {
+        "tenantId": {},
+        "projectId": {},
+        "deviceId": {}
+      },
+      "messages": {
+        "LIVE": {
+          "$ref": "#/components/messages/LIVE"
+        }
+      },
+      "x-direction": "edge-to-cloud"
+    },
+    "channel4": {
+      "address": "crane/v2/{tenantId}/{projectId}/{deviceId}/meter",
+      "parameters": {
+        "tenantId": {},
+        "projectId": {},
+        "deviceId": {}
+      },
+      "messages": {
+        "METER": {
+          "$ref": "#/components/messages/METER"
+        }
+      },
+      "x-direction": "edge-to-cloud"
+    },
+    "channel5": {
+      "address": "crane/v2/{tenantId}/{projectId}/{deviceId}/alarm",
+      "parameters": {
+        "tenantId": {},
+        "projectId": {},
+        "deviceId": {}
+      },
+      "messages": {
+        "ALARM": {
+          "$ref": "#/components/messages/ALARM"
+        }
+      },
+      "x-direction": "edge-to-cloud"
+    },
+    "channel6": {
+      "address": "crane/v2/{tenantId}/{projectId}/{deviceId}/event",
+      "parameters": {
+        "tenantId": {},
+        "projectId": {},
+        "deviceId": {}
+      },
+      "messages": {
+        "EVENT": {
+          "$ref": "#/components/messages/EVENT"
+        }
+      },
+      "x-direction": "edge-to-cloud"
+    },
+    "channel7": {
+      "address": "crane/v2/{tenantId}/{projectId}/{deviceId}/alarm/state",
+      "parameters": {
+        "tenantId": {},
+        "projectId": {},
+        "deviceId": {}
+      },
+      "messages": {
+        "ALARM_STATE": {
+          "$ref": "#/components/messages/ALARM_STATE"
+        }
+      },
+      "x-direction": "edge-to-cloud"
+    },
+    "channel8": {
+      "address": "crane/v2/{tenantId}/{projectId}/{deviceId}/event/ack",
+      "parameters": {
+        "tenantId": {},
+        "projectId": {},
+        "deviceId": {}
+      },
+      "messages": {
+        "DATA_ACK": {
+          "$ref": "#/components/messages/DATA_ACK"
+        }
+      },
+      "x-direction": "cloud-to-edge"
+    },
+    "channel9": {
+      "address": "crane/v2/{tenantId}/{projectId}/{deviceId}/command/watch/start",
+      "parameters": {
+        "tenantId": {},
+        "projectId": {},
+        "deviceId": {}
+      },
+      "messages": {
+        "WATCH_START": {
+          "$ref": "#/components/messages/WATCH_START"
+        }
+      },
+      "x-direction": "cloud-to-edge"
+    },
+    "channel10": {
+      "address": "crane/v2/{tenantId}/{projectId}/{deviceId}/command/watch/renew",
+      "parameters": {
+        "tenantId": {},
+        "projectId": {},
+        "deviceId": {}
+      },
+      "messages": {
+        "WATCH_RENEW": {
+          "$ref": "#/components/messages/WATCH_RENEW"
+        }
+      },
+      "x-direction": "cloud-to-edge"
+    },
+    "channel11": {
+      "address": "crane/v2/{tenantId}/{projectId}/{deviceId}/command/watch/stop",
+      "parameters": {
+        "tenantId": {},
+        "projectId": {},
+        "deviceId": {}
+      },
+      "messages": {
+        "WATCH_STOP": {
+          "$ref": "#/components/messages/WATCH_STOP"
+        }
+      },
+      "x-direction": "cloud-to-edge"
+    },
+    "channel12": {
+      "address": "crane/v2/{tenantId}/{projectId}/{deviceId}/command/ack",
+      "parameters": {
+        "tenantId": {},
+        "projectId": {},
+        "deviceId": {}
+      },
+      "messages": {
+        "WATCH_ACK": {
+          "$ref": "#/components/messages/WATCH_ACK"
+        }
+      },
+      "x-direction": "edge-to-cloud"
+    }
+  },
+  "operations": {
+    "channel0": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/channel0"
+      },
+      "bindings": {
+        "mqtt": {
+          "qos": 1,
+          "bindingVersion": "0.2.0"
+        }
+      }
+    },
+    "channel1": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/channel1"
+      },
+      "bindings": {
+        "mqtt": {
+          "qos": 0,
+          "bindingVersion": "0.2.0"
+        }
+      }
+    },
+    "channel2": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/channel2"
+      },
+      "bindings": {
+        "mqtt": {
+          "qos": 1,
+          "bindingVersion": "0.2.0"
+        }
+      }
+    },
+    "channel3": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/channel3"
+      },
+      "bindings": {
+        "mqtt": {
+          "qos": 0,
+          "bindingVersion": "0.2.0"
+        }
+      }
+    },
+    "channel4": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/channel4"
+      },
+      "bindings": {
+        "mqtt": {
+          "qos": 1,
+          "bindingVersion": "0.2.0"
+        }
+      }
+    },
+    "channel5": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/channel5"
+      },
+      "bindings": {
+        "mqtt": {
+          "qos": 1,
+          "bindingVersion": "0.2.0"
+        }
+      }
+    },
+    "channel6": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/channel6"
+      },
+      "bindings": {
+        "mqtt": {
+          "qos": 1,
+          "bindingVersion": "0.2.0"
+        }
+      }
+    },
+    "channel7": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/channel7"
+      },
+      "bindings": {
+        "mqtt": {
+          "qos": 1,
+          "bindingVersion": "0.2.0"
+        }
+      }
+    },
+    "channel8": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/channel8"
+      },
+      "bindings": {
+        "mqtt": {
+          "qos": 1,
+          "bindingVersion": "0.2.0"
+        }
+      }
+    },
+    "channel9": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/channel9"
+      },
+      "bindings": {
+        "mqtt": {
+          "qos": 1,
+          "bindingVersion": "0.2.0"
+        }
+      }
+    },
+    "channel10": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/channel10"
+      },
+      "bindings": {
+        "mqtt": {
+          "qos": 1,
+          "bindingVersion": "0.2.0"
+        }
+      }
+    },
+    "channel11": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/channel11"
+      },
+      "bindings": {
+        "mqtt": {
+          "qos": 1,
+          "bindingVersion": "0.2.0"
+        }
+      }
+    },
+    "channel12": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/channel12"
+      },
+      "bindings": {
+        "mqtt": {
+          "qos": 1,
+          "bindingVersion": "0.2.0"
+        }
+      }
+    }
+  },
+  "components": {
+    "messages": {
+      "BIRTH": {
+        "payload": {
+          "schemaFormat": "application/schema+json;version=draft-07",
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "schemaVersion",
+              "messageId",
+              "tenantId",
+              "projectId",
+              "deviceId",
+              "runtimeInstanceId",
+              "bindingRevision",
+              "configRevision",
+              "bootId",
+              "bootSeq",
+              "sequence",
+              "sentAt",
+              "kind",
+              "correlationId",
+              "payload"
+            ],
+            "properties": {
+              "schemaVersion": {
+                "type": "integer",
+                "const": 2
+              },
+              "messageId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "tenantId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "projectId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "deviceId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "runtimeInstanceId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "bindingRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "configRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "bootId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "bootSeq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sequence": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sentAt": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "kind": {
+                "const": "BIRTH"
+              },
+              "correlationId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{0,80}$"
+              },
+              "payload": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "edgeHealth",
+                  "controllerHealth",
+                  "sensorHealth",
+                  "softwareVersion",
+                  "sourceNamespace"
+                ],
+                "properties": {
+                  "edgeHealth": {
+                    "type": "string",
+                    "enum": [
+                      "OK",
+                      "DEGRADED",
+                      "ERROR",
+                      "UNKNOWN"
+                    ]
+                  },
+                  "controllerHealth": {
+                    "type": "string",
+                    "enum": [
+                      "OK",
+                      "DEGRADED",
+                      "ERROR",
+                      "UNKNOWN"
+                    ]
+                  },
+                  "sensorHealth": {
+                    "type": "string",
+                    "enum": [
+                      "OK",
+                      "DEGRADED",
+                      "ERROR",
+                      "UNKNOWN"
+                    ]
+                  },
+                  "softwareVersion": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  },
+                  "sourceNamespace": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.:-]{1,80}$"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "LWT": {
+        "payload": {
+          "schemaFormat": "application/schema+json;version=draft-07",
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "schemaVersion",
+              "messageId",
+              "tenantId",
+              "projectId",
+              "deviceId",
+              "runtimeInstanceId",
+              "bindingRevision",
+              "configRevision",
+              "bootId",
+              "bootSeq",
+              "sequence",
+              "sentAt",
+              "kind",
+              "correlationId",
+              "payload"
+            ],
+            "properties": {
+              "schemaVersion": {
+                "type": "integer",
+                "const": 2
+              },
+              "messageId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "tenantId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "projectId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "deviceId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "runtimeInstanceId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "bindingRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "configRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "bootId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "bootSeq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sequence": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sentAt": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "kind": {
+                "const": "LWT"
+              },
+              "correlationId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{0,80}$"
+              },
+              "payload": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "reason"
+                ],
+                "properties": {
+                  "reason": {
+                    "type": "string",
+                    "enum": [
+                      "GRACEFUL",
+                      "UNEXPECTED_DISCONNECT",
+                      "PAUSED",
+                      "REVOKED"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "DEATH": {
+        "payload": {
+          "schemaFormat": "application/schema+json;version=draft-07",
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "schemaVersion",
+              "messageId",
+              "tenantId",
+              "projectId",
+              "deviceId",
+              "runtimeInstanceId",
+              "bindingRevision",
+              "configRevision",
+              "bootId",
+              "bootSeq",
+              "sequence",
+              "sentAt",
+              "kind",
+              "correlationId",
+              "payload"
+            ],
+            "properties": {
+              "schemaVersion": {
+                "type": "integer",
+                "const": 2
+              },
+              "messageId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "tenantId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "projectId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "deviceId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "runtimeInstanceId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "bindingRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "configRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "bootId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "bootSeq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sequence": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sentAt": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "kind": {
+                "const": "DEATH"
+              },
+              "correlationId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{0,80}$"
+              },
+              "payload": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "reason"
+                ],
+                "properties": {
+                  "reason": {
+                    "type": "string",
+                    "enum": [
+                      "GRACEFUL",
+                      "UNEXPECTED_DISCONNECT",
+                      "PAUSED",
+                      "REVOKED"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "HEARTBEAT": {
+        "payload": {
+          "schemaFormat": "application/schema+json;version=draft-07",
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "schemaVersion",
+              "messageId",
+              "tenantId",
+              "projectId",
+              "deviceId",
+              "runtimeInstanceId",
+              "bindingRevision",
+              "configRevision",
+              "bootId",
+              "bootSeq",
+              "sequence",
+              "sentAt",
+              "kind",
+              "correlationId",
+              "payload"
+            ],
+            "properties": {
+              "schemaVersion": {
+                "type": "integer",
+                "const": 2
+              },
+              "messageId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "tenantId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "projectId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "deviceId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "runtimeInstanceId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "bindingRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "configRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "bootId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "bootSeq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sequence": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sentAt": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "kind": {
+                "const": "HEARTBEAT"
+              },
+              "correlationId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{0,80}$"
+              },
+              "payload": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "edgeHealth",
+                  "controllerHealth",
+                  "sensorHealth",
+                  "subscriptionReady",
+                  "lastSourceReadAt",
+                  "sourceReadErrors",
+                  "outboxDepth"
+                ],
+                "properties": {
+                  "edgeHealth": {
+                    "type": "string",
+                    "enum": [
+                      "OK",
+                      "DEGRADED",
+                      "ERROR",
+                      "UNKNOWN"
+                    ]
+                  },
+                  "controllerHealth": {
+                    "type": "string",
+                    "enum": [
+                      "OK",
+                      "DEGRADED",
+                      "ERROR",
+                      "UNKNOWN"
+                    ]
+                  },
+                  "sensorHealth": {
+                    "type": "string",
+                    "enum": [
+                      "OK",
+                      "DEGRADED",
+                      "ERROR",
+                      "UNKNOWN"
+                    ]
+                  },
+                  "subscriptionReady": {
+                    "type": "boolean"
+                  },
+                  "lastSourceReadAt": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "format": "date-time"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "sourceReadErrors": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "outboxDepth": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "SNAPSHOT": {
+        "payload": {
+          "schemaFormat": "application/schema+json;version=draft-07",
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "schemaVersion",
+              "messageId",
+              "tenantId",
+              "projectId",
+              "deviceId",
+              "runtimeInstanceId",
+              "bindingRevision",
+              "configRevision",
+              "bootId",
+              "bootSeq",
+              "sequence",
+              "sentAt",
+              "kind",
+              "correlationId",
+              "payload"
+            ],
+            "properties": {
+              "schemaVersion": {
+                "type": "integer",
+                "const": 2
+              },
+              "messageId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "tenantId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "projectId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "deviceId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "runtimeInstanceId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "bindingRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "configRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "bootId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "bootSeq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sequence": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sentAt": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "kind": {
+                "const": "SNAPSHOT"
+              },
+              "correlationId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{0,80}$"
+              },
+              "payload": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "sourceNamespace",
+                  "sourceEpoch",
+                  "observations"
+                ],
+                "properties": {
+                  "sourceNamespace": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.:-]{1,80}$"
+                  },
+                  "sourceEpoch": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.-]{1,80}$"
+                  },
+                  "observations": {
+                    "type": "array",
+                    "maxItems": 128,
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "signalCode",
+                        "valueKind",
+                        "numberValue",
+                        "enumValue",
+                        "boolValue",
+                        "unit",
+                        "quality",
+                        "observedAt",
+                        "sourceTime",
+                        "timeBasis"
+                      ],
+                      "properties": {
+                        "signalCode": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_.-]{1,80}$"
+                        },
+                        "valueKind": {
+                          "type": "string",
+                          "enum": [
+                            "NUMBER",
+                            "ENUM",
+                            "BOOL"
+                          ]
+                        },
+                        "numberValue": {
+                          "anyOf": [
+                            {
+                              "type": "number"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "enumValue": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 64
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "boolValue": {
+                          "anyOf": [
+                            {
+                              "type": "boolean"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "unit": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 24
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "quality": {
+                          "type": "string",
+                          "enum": [
+                            "GOOD",
+                            "UNCERTAIN",
+                            "BAD",
+                            "MISSING"
+                          ]
+                        },
+                        "observedAt": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "sourceTime": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "timeBasis": {
+                          "type": "string",
+                          "enum": [
+                            "SOURCE_TIME",
+                            "VERIFIED_READ",
+                            "EDGE_RECEIVE",
+                            "UNKNOWN"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "LIVE": {
+        "payload": {
+          "schemaFormat": "application/schema+json;version=draft-07",
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "schemaVersion",
+              "messageId",
+              "tenantId",
+              "projectId",
+              "deviceId",
+              "runtimeInstanceId",
+              "bindingRevision",
+              "configRevision",
+              "bootId",
+              "bootSeq",
+              "sequence",
+              "sentAt",
+              "kind",
+              "correlationId",
+              "payload"
+            ],
+            "properties": {
+              "schemaVersion": {
+                "type": "integer",
+                "const": 2
+              },
+              "messageId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "tenantId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "projectId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "deviceId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "runtimeInstanceId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "bindingRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "configRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "bootId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "bootSeq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sequence": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sentAt": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "kind": {
+                "const": "LIVE"
+              },
+              "correlationId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{0,80}$"
+              },
+              "payload": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "leaseId",
+                  "generation",
+                  "sourceNamespace",
+                  "sourceEpoch",
+                  "observations"
+                ],
+                "properties": {
+                  "leaseId": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,80}$"
+                  },
+                  "generation": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9007199254740991
+                  },
+                  "sourceNamespace": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.:-]{1,80}$"
+                  },
+                  "sourceEpoch": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.-]{1,80}$"
+                  },
+                  "observations": {
+                    "type": "array",
+                    "maxItems": 128,
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "signalCode",
+                        "valueKind",
+                        "numberValue",
+                        "enumValue",
+                        "boolValue",
+                        "unit",
+                        "quality",
+                        "observedAt",
+                        "sourceTime",
+                        "timeBasis"
+                      ],
+                      "properties": {
+                        "signalCode": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_.-]{1,80}$"
+                        },
+                        "valueKind": {
+                          "type": "string",
+                          "enum": [
+                            "NUMBER",
+                            "ENUM",
+                            "BOOL"
+                          ]
+                        },
+                        "numberValue": {
+                          "anyOf": [
+                            {
+                              "type": "number"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "enumValue": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 64
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "boolValue": {
+                          "anyOf": [
+                            {
+                              "type": "boolean"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "unit": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 24
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "quality": {
+                          "type": "string",
+                          "enum": [
+                            "GOOD",
+                            "UNCERTAIN",
+                            "BAD",
+                            "MISSING"
+                          ]
+                        },
+                        "observedAt": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "sourceTime": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "timeBasis": {
+                          "type": "string",
+                          "enum": [
+                            "SOURCE_TIME",
+                            "VERIFIED_READ",
+                            "EDGE_RECEIVE",
+                            "UNKNOWN"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "METER": {
+        "payload": {
+          "schemaFormat": "application/schema+json;version=draft-07",
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "schemaVersion",
+              "messageId",
+              "tenantId",
+              "projectId",
+              "deviceId",
+              "runtimeInstanceId",
+              "bindingRevision",
+              "configRevision",
+              "bootId",
+              "bootSeq",
+              "sequence",
+              "sentAt",
+              "kind",
+              "correlationId",
+              "payload"
+            ],
+            "properties": {
+              "schemaVersion": {
+                "type": "integer",
+                "const": 2
+              },
+              "messageId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "tenantId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "projectId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "deviceId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "runtimeInstanceId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "bindingRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "configRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "bootId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "bootSeq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sequence": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sentAt": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "kind": {
+                "const": "METER"
+              },
+              "correlationId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{0,80}$"
+              },
+              "payload": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "sourceNamespace",
+                  "sourceEpoch",
+                  "samples"
+                ],
+                "properties": {
+                  "sourceNamespace": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.:-]{1,80}$"
+                  },
+                  "sourceEpoch": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.-]{1,80}$"
+                  },
+                  "samples": {
+                    "type": "array",
+                    "maxItems": 64,
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "meterCode",
+                        "pointCode",
+                        "metric",
+                        "factId",
+                        "sourceSeq",
+                        "counterEpoch",
+                        "observedAt",
+                        "timeBasis",
+                        "unit",
+                        "quality",
+                        "value",
+                        "businessDate",
+                        "revision",
+                        "finality"
+                      ],
+                      "properties": {
+                        "meterCode": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_.-]{1,120}$"
+                        },
+                        "pointCode": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_.-]{1,80}$"
+                        },
+                        "metric": {
+                          "type": "string",
+                          "enum": [
+                            "cycles",
+                            "hours",
+                            "mechanism_running_hours",
+                            "daily_auto_hours",
+                            "production_tonnes",
+                            "daily_job_count",
+                            "state"
+                          ]
+                        },
+                        "factId": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_.:-]{1,120}$"
+                        },
+                        "sourceSeq": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "pattern": "^[0-9]{1,30}$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "counterEpoch": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "pattern": "^[A-Za-z0-9_.-]{1,80}$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "observedAt": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "timeBasis": {
+                          "type": "string",
+                          "enum": [
+                            "SOURCE_TIME",
+                            "VERIFIED_READ",
+                            "EDGE_RECEIVE",
+                            "UNKNOWN"
+                          ]
+                        },
+                        "unit": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 24
+                        },
+                        "quality": {
+                          "type": "string",
+                          "enum": [
+                            "GOOD",
+                            "UNCERTAIN",
+                            "BAD",
+                            "MISSING"
+                          ]
+                        },
+                        "value": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "pattern": "^(0|[1-9][0-9]{0,19})(\\.[0-9]{1,6})?$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "businessDate": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "revision": {
+                          "anyOf": [
+                            {
+                              "type": "integer",
+                              "minimum": 1,
+                              "maximum": 9007199254740991
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "finality": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "enum": [
+                                "PROVISIONAL",
+                                "FINAL"
+                              ]
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "ALARM": {
+        "payload": {
+          "schemaFormat": "application/schema+json;version=draft-07",
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "schemaVersion",
+              "messageId",
+              "tenantId",
+              "projectId",
+              "deviceId",
+              "runtimeInstanceId",
+              "bindingRevision",
+              "configRevision",
+              "bootId",
+              "bootSeq",
+              "sequence",
+              "sentAt",
+              "kind",
+              "correlationId",
+              "payload"
+            ],
+            "properties": {
+              "schemaVersion": {
+                "type": "integer",
+                "const": 2
+              },
+              "messageId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "tenantId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "projectId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "deviceId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "runtimeInstanceId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "bindingRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "configRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "bootId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "bootSeq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sequence": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sentAt": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "kind": {
+                "const": "ALARM"
+              },
+              "correlationId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{0,80}$"
+              },
+              "payload": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "sourceNamespace",
+                  "sourceEpoch",
+                  "factId",
+                  "sourceSeq",
+                  "occurredAt",
+                  "timeBasis",
+                  "conditionKey",
+                  "instanceId",
+                  "eventType",
+                  "severity",
+                  "code",
+                  "text"
+                ],
+                "properties": {
+                  "sourceNamespace": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.:-]{1,80}$"
+                  },
+                  "sourceEpoch": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.-]{1,80}$"
+                  },
+                  "factId": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.:-]{1,120}$"
+                  },
+                  "sourceSeq": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^[0-9]{1,30}$"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "occurredAt": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "format": "date-time"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "timeBasis": {
+                    "type": "string",
+                    "enum": [
+                      "SOURCE_TIME",
+                      "VERIFIED_READ",
+                      "EDGE_RECEIVE",
+                      "UNKNOWN"
+                    ]
+                  },
+                  "conditionKey": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.:-]{1,120}$"
+                  },
+                  "instanceId": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.:-]{1,120}$"
+                  },
+                  "eventType": {
+                    "type": "string",
+                    "enum": [
+                      "OCCURRED",
+                      "CLEARED",
+                      "INFORMATION"
+                    ]
+                  },
+                  "severity": {
+                    "type": "string",
+                    "enum": [
+                      "INFO",
+                      "WARNING",
+                      "CRITICAL"
+                    ]
+                  },
+                  "code": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.:-]{1,80}$"
+                  },
+                  "text": {
+                    "type": "string",
+                    "minLength": 0,
+                    "maxLength": 240
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "EVENT": {
+        "payload": {
+          "schemaFormat": "application/schema+json;version=draft-07",
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "schemaVersion",
+              "messageId",
+              "tenantId",
+              "projectId",
+              "deviceId",
+              "runtimeInstanceId",
+              "bindingRevision",
+              "configRevision",
+              "bootId",
+              "bootSeq",
+              "sequence",
+              "sentAt",
+              "kind",
+              "correlationId",
+              "payload"
+            ],
+            "properties": {
+              "schemaVersion": {
+                "type": "integer",
+                "const": 2
+              },
+              "messageId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "tenantId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "projectId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "deviceId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "runtimeInstanceId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "bindingRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "configRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "bootId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "bootSeq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sequence": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sentAt": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "kind": {
+                "const": "EVENT"
+              },
+              "correlationId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{0,80}$"
+              },
+              "payload": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "sourceNamespace",
+                  "sourceEpoch",
+                  "factId",
+                  "sourceSeq",
+                  "occurredAt",
+                  "timeBasis",
+                  "conditionKey",
+                  "instanceId",
+                  "eventType",
+                  "severity",
+                  "code",
+                  "text"
+                ],
+                "properties": {
+                  "sourceNamespace": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.:-]{1,80}$"
+                  },
+                  "sourceEpoch": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.-]{1,80}$"
+                  },
+                  "factId": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.:-]{1,120}$"
+                  },
+                  "sourceSeq": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^[0-9]{1,30}$"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "occurredAt": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "format": "date-time"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "timeBasis": {
+                    "type": "string",
+                    "enum": [
+                      "SOURCE_TIME",
+                      "VERIFIED_READ",
+                      "EDGE_RECEIVE",
+                      "UNKNOWN"
+                    ]
+                  },
+                  "conditionKey": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.:-]{1,120}$"
+                  },
+                  "instanceId": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.:-]{1,120}$"
+                  },
+                  "eventType": {
+                    "type": "string",
+                    "enum": [
+                      "OCCURRED",
+                      "CLEARED",
+                      "INFORMATION"
+                    ]
+                  },
+                  "severity": {
+                    "type": "string",
+                    "enum": [
+                      "INFO",
+                      "WARNING",
+                      "CRITICAL"
+                    ]
+                  },
+                  "code": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.:-]{1,80}$"
+                  },
+                  "text": {
+                    "type": "string",
+                    "minLength": 0,
+                    "maxLength": 240
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "ALARM_STATE": {
+        "payload": {
+          "schemaFormat": "application/schema+json;version=draft-07",
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "schemaVersion",
+              "messageId",
+              "tenantId",
+              "projectId",
+              "deviceId",
+              "runtimeInstanceId",
+              "bindingRevision",
+              "configRevision",
+              "bootId",
+              "bootSeq",
+              "sequence",
+              "sentAt",
+              "kind",
+              "correlationId",
+              "payload"
+            ],
+            "properties": {
+              "schemaVersion": {
+                "type": "integer",
+                "const": 2
+              },
+              "messageId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "tenantId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "projectId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "deviceId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "runtimeInstanceId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "bindingRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "configRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "bootId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "bootSeq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sequence": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sentAt": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "kind": {
+                "const": "ALARM_STATE"
+              },
+              "correlationId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{0,80}$"
+              },
+              "payload": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "sourceNamespace",
+                  "sourceEpoch",
+                  "complete",
+                  "scope",
+                  "snapshotId",
+                  "asOf",
+                  "throughCursor",
+                  "activeConditions"
+                ],
+                "properties": {
+                  "sourceNamespace": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.:-]{1,80}$"
+                  },
+                  "sourceEpoch": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.-]{1,80}$"
+                  },
+                  "complete": {
+                    "type": "boolean"
+                  },
+                  "scope": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.:-]{1,80}$"
+                  },
+                  "snapshotId": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.:-]{1,120}$"
+                  },
+                  "asOf": {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  "throughCursor": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9_.:-]{0,120}$"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "activeConditions": {
+                    "type": "array",
+                    "maxItems": 128,
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "conditionKey",
+                        "instanceId",
+                        "severity",
+                        "code",
+                        "text",
+                        "occurredAt",
+                        "timeBasis"
+                      ],
+                      "properties": {
+                        "conditionKey": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_.:-]{1,120}$"
+                        },
+                        "instanceId": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_.:-]{1,120}$"
+                        },
+                        "severity": {
+                          "type": "string",
+                          "enum": [
+                            "INFO",
+                            "WARNING",
+                            "CRITICAL"
+                          ]
+                        },
+                        "code": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_.:-]{1,80}$"
+                        },
+                        "text": {
+                          "type": "string",
+                          "minLength": 0,
+                          "maxLength": 240
+                        },
+                        "occurredAt": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "timeBasis": {
+                          "type": "string",
+                          "enum": [
+                            "SOURCE_TIME",
+                            "VERIFIED_READ",
+                            "EDGE_RECEIVE",
+                            "UNKNOWN"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "DATA_ACK": {
+        "payload": {
+          "schemaFormat": "application/schema+json;version=draft-07",
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "schemaVersion",
+              "messageId",
+              "tenantId",
+              "projectId",
+              "deviceId",
+              "runtimeInstanceId",
+              "bindingRevision",
+              "configRevision",
+              "bootId",
+              "bootSeq",
+              "sequence",
+              "sentAt",
+              "kind",
+              "correlationId",
+              "payload"
+            ],
+            "properties": {
+              "schemaVersion": {
+                "type": "integer",
+                "const": 2
+              },
+              "messageId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "tenantId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "projectId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "deviceId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "runtimeInstanceId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "bindingRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "configRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "bootId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "bootSeq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sequence": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sentAt": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "kind": {
+                "const": "DATA_ACK"
+              },
+              "correlationId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{0,80}$"
+              },
+              "payload": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "sourceMessageId",
+                  "sourcePayloadDigest",
+                  "result",
+                  "code",
+                  "duplicate"
+                ],
+                "properties": {
+                  "sourceMessageId": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,80}$"
+                  },
+                  "sourcePayloadDigest": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{64}$"
+                  },
+                  "result": {
+                    "type": "string",
+                    "enum": [
+                      "STORED",
+                      "REJECTED",
+                      "RETRY"
+                    ]
+                  },
+                  "code": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.-]{1,64}$"
+                  },
+                  "duplicate": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "WATCH_START": {
+        "payload": {
+          "schemaFormat": "application/schema+json;version=draft-07",
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "schemaVersion",
+              "messageId",
+              "tenantId",
+              "projectId",
+              "deviceId",
+              "runtimeInstanceId",
+              "bindingRevision",
+              "configRevision",
+              "bootId",
+              "bootSeq",
+              "sequence",
+              "sentAt",
+              "kind",
+              "correlationId",
+              "payload"
+            ],
+            "properties": {
+              "schemaVersion": {
+                "type": "integer",
+                "const": 2
+              },
+              "messageId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "tenantId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "projectId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "deviceId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "runtimeInstanceId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "bindingRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "configRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "bootId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "bootSeq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sequence": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sentAt": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "kind": {
+                "const": "WATCH_START"
+              },
+              "correlationId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{0,80}$"
+              },
+              "payload": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "leaseId",
+                  "generation",
+                  "ttlSeconds",
+                  "telemetryHz",
+                  "expiresAt"
+                ],
+                "properties": {
+                  "leaseId": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,80}$"
+                  },
+                  "generation": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9007199254740991
+                  },
+                  "ttlSeconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 600
+                  },
+                  "telemetryHz": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 2
+                  },
+                  "expiresAt": {
+                    "type": "string",
+                    "format": "date-time"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "WATCH_RENEW": {
+        "payload": {
+          "schemaFormat": "application/schema+json;version=draft-07",
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "schemaVersion",
+              "messageId",
+              "tenantId",
+              "projectId",
+              "deviceId",
+              "runtimeInstanceId",
+              "bindingRevision",
+              "configRevision",
+              "bootId",
+              "bootSeq",
+              "sequence",
+              "sentAt",
+              "kind",
+              "correlationId",
+              "payload"
+            ],
+            "properties": {
+              "schemaVersion": {
+                "type": "integer",
+                "const": 2
+              },
+              "messageId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "tenantId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "projectId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "deviceId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "runtimeInstanceId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "bindingRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "configRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "bootId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "bootSeq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sequence": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sentAt": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "kind": {
+                "const": "WATCH_RENEW"
+              },
+              "correlationId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{0,80}$"
+              },
+              "payload": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "leaseId",
+                  "generation",
+                  "ttlSeconds",
+                  "telemetryHz",
+                  "expiresAt"
+                ],
+                "properties": {
+                  "leaseId": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,80}$"
+                  },
+                  "generation": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9007199254740991
+                  },
+                  "ttlSeconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 600
+                  },
+                  "telemetryHz": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 2
+                  },
+                  "expiresAt": {
+                    "type": "string",
+                    "format": "date-time"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "WATCH_STOP": {
+        "payload": {
+          "schemaFormat": "application/schema+json;version=draft-07",
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "schemaVersion",
+              "messageId",
+              "tenantId",
+              "projectId",
+              "deviceId",
+              "runtimeInstanceId",
+              "bindingRevision",
+              "configRevision",
+              "bootId",
+              "bootSeq",
+              "sequence",
+              "sentAt",
+              "kind",
+              "correlationId",
+              "payload"
+            ],
+            "properties": {
+              "schemaVersion": {
+                "type": "integer",
+                "const": 2
+              },
+              "messageId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "tenantId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "projectId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "deviceId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "runtimeInstanceId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "bindingRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "configRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "bootId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "bootSeq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sequence": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sentAt": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "kind": {
+                "const": "WATCH_STOP"
+              },
+              "correlationId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{0,80}$"
+              },
+              "payload": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "leaseId",
+                  "generation",
+                  "ttlSeconds",
+                  "telemetryHz",
+                  "expiresAt"
+                ],
+                "properties": {
+                  "leaseId": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,80}$"
+                  },
+                  "generation": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9007199254740991
+                  },
+                  "ttlSeconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 600
+                  },
+                  "telemetryHz": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 2
+                  },
+                  "expiresAt": {
+                    "type": "string",
+                    "format": "date-time"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "WATCH_ACK": {
+        "payload": {
+          "schemaFormat": "application/schema+json;version=draft-07",
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "schemaVersion",
+              "messageId",
+              "tenantId",
+              "projectId",
+              "deviceId",
+              "runtimeInstanceId",
+              "bindingRevision",
+              "configRevision",
+              "bootId",
+              "bootSeq",
+              "sequence",
+              "sentAt",
+              "kind",
+              "correlationId",
+              "payload"
+            ],
+            "properties": {
+              "schemaVersion": {
+                "type": "integer",
+                "const": 2
+              },
+              "messageId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "tenantId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "projectId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "deviceId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "runtimeInstanceId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "bindingRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "configRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "bootId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "bootSeq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sequence": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sentAt": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "kind": {
+                "const": "WATCH_ACK"
+              },
+              "correlationId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{0,80}$"
+              },
+              "payload": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "commandId",
+                  "leaseId",
+                  "generation",
+                  "result",
+                  "appliedAt"
+                ],
+                "properties": {
+                  "commandId": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,80}$"
+                  },
+                  "leaseId": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,80}$"
+                  },
+                  "generation": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9007199254740991
+                  },
+                  "result": {
+                    "type": "string",
+                    "enum": [
+                      "APPLIED",
+                      "IGNORED_STALE",
+                      "REJECTED"
+                    ]
+                  },
+                  "appliedAt": {
+                    "type": "string",
+                    "format": "date-time"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "securitySchemes": {
+      "deviceCertificate": {
+        "type": "X509"
+      }
+    }
+  }
+}

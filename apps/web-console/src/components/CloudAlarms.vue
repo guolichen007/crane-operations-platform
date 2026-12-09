@@ -1,11 +1,34 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
 import { listAlarms } from '../cloud/api';
+import { listAlarmInstances, ackAlarmInstance, type AlarmInstanceView } from '../cloud/maintenance';
 import { formatCloudTime } from '../cloud/format';
 import { useCloudQuery } from '../cloud/useCloudQuery';
 import SeverityBadge from './SeverityBadge.vue';
 import StatusPill from './StatusPill.vue';
+const queryClient = useQueryClient();
 const { data, error, loading, refresh } = useCloudQuery(listAlarms);
+const instState = ref('');
+const instSeverity = ref('');
+const instCursor = ref<string | undefined>(undefined);
+const instNotice = ref('');
+const instError = ref('');
+const instances = useQuery({
+  queryKey: computed(() => ['rf01-alarm-instances', instState.value, instSeverity.value, instCursor.value ?? '']),
+  queryFn: () => listAlarmInstances({ state: instState.value || undefined, severity: instSeverity.value || undefined, cursor: instCursor.value, limit: 50 }),
+});
+const ackMut = useMutation({
+  mutationFn: (inst: AlarmInstanceView) => ackAlarmInstance(inst.id, inst.rowVersion, '操作员已查看知悉'),
+  onSuccess: () => {
+    instNotice.value = '已记录人工知悉确认（不清除现场故障，不写入 PLC）';
+    instError.value = '';
+    void queryClient.invalidateQueries({ queryKey: ['rf01-alarm-instances'] });
+  },
+  onError: (e: unknown) => {
+    instError.value = e instanceof Error ? e.message : '知悉确认失败';
+  },
+});
 const search = ref('');
 const device = ref(''),
   date = ref('');
@@ -84,6 +107,57 @@ const filtered = computed(() =>
       </table>
     </div>
     <p v-if="!loading && !error && !filtered.length" class="empty-state">无匹配的云端告警记录</p>
+
+    <section class="alarm-instances-block" data-testid="rf01-alarm-instances">
+      <h3>REAL / V2 告警实例（服务端筛选与游标分页）</h3>
+      <div class="filter-toolbar">
+        <select v-model="instState" aria-label="实例状态" @change="instCursor = undefined">
+          <option value="">全部状态</option>
+          <option value="ACTIVE">活动中</option>
+          <option value="CLEARED">已恢复</option>
+        </select>
+        <select v-model="instSeverity" aria-label="实例级别" @change="instCursor = undefined">
+          <option value="">全部级别</option>
+          <option value="CRITICAL">严重</option>
+          <option value="WARNING">警告</option>
+          <option value="INFO">提示</option>
+        </select>
+        <button @click="instances.refetch()">刷新实例</button>
+        <button v-if="instCursor" @click="instCursor = undefined">回到首页</button>
+        <button v-if="instances.data.value?.nextCursor" data-testid="rf01-alarm-next-page" @click="instCursor = instances.data.value?.nextCursor ?? undefined">下一页</button>
+      </div>
+      <p v-if="instNotice" role="status">{{ instNotice }}</p>
+      <p v-if="instError" role="alert">{{ instError }}</p>
+      <div v-if="instances.data.value?.items.length" class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>资产 / 运行身份</th>
+              <th>告警码 / 条件</th>
+              <th>级别</th>
+              <th>故障状态</th>
+              <th>知悉状态</th>
+              <th>更新时间</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="inst in instances.data.value.items" :key="inst.id" data-testid="rf01-alarm-instance">
+              <td>{{ inst.assetId }} / {{ inst.runtimeId }}</td>
+              <td><b>{{ inst.code }}</b><div>{{ inst.text }}</div></td>
+              <td>{{ inst.severity }}</td>
+              <td>{{ inst.state === 'ACTIVE' ? '活动中' : inst.clearedTimeKnown ? '已恢复' : '已恢复（时间未知）' }}</td>
+              <td>{{ inst.ackState === 'ACKED' ? `已知悉（${inst.ackedBy ?? ''}）` : '未知悉' }}</td>
+              <td>{{ formatCloudTime(inst.updatedAt) }}</td>
+              <td>
+                <button v-if="inst.ackState === 'UNACKED'" :disabled="ackMut.isPending.value" data-testid="rf01-alarm-ack-btn" @click="ackMut.mutate(inst)">知悉确认</button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p v-else-if="!instances.isLoading.value" class="empty-state">暂无 V2 告警实例</p>
+    </section>
   </section>
 </template>
 <style scoped>

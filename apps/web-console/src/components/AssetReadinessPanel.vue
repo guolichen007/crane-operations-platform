@@ -5,10 +5,10 @@
 import { computed, ref } from 'vue';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
 import {
-  getReadiness, listPending, listPoints, listIssues, listRules, listPointChanges, listMeters,
+  getReadiness, getAssetDiagnostics, listPending, listPoints, listIssues, listRules, listPointChanges, listMeters,
   decidePending, setInstalledAt, confirmPoint, recordBaseline, approveRule, setStatutoryInspection, confirmCounterReset,
   ISSUE_TEXT, CONFIRM_TEXT, ADDRESS_KIND_TEXT, APPROVAL_TEXT, RULE_TYPE_TEXT, formatNumber, sourceModeBadge,
-  type PointView, type PendingView, type RuleView, type MeterView,
+  type PointView, type PendingView, type RuleView, type MeterView, type DiagnosticSignal,
 } from '../cloud/maintenance';
 import { formatCloudTime as fmt } from '../cloud/format';
 import { ApiError } from '../cloud/client';
@@ -28,6 +28,21 @@ const issues = useQuery({ queryKey: computed(() => ['r9-issues', id.value]), que
 const rules = useQuery({ queryKey: computed(() => ['r9-rules', id.value]), queryFn: () => listRules(id.value) });
 const changes = useQuery({ queryKey: computed(() => ['r9-point-changes', id.value]), queryFn: () => listPointChanges(id.value) });
 const meters = useQuery({ queryKey: computed(() => ['r9-meters', id.value]), queryFn: () => listMeters(id.value) });
+const diagnostics = useQuery({ queryKey: computed(() => ['rf01-diagnostics', id.value]), queryFn: () => getAssetDiagnostics(id.value) });
+
+const COMM_STATE_TEXT: Record<string, string> = {
+  DRAFT: '草稿（无接入权限）', PREPARED: '已准备（待审批）', APPROVED: '已批准', DIAGNOSTIC: '只读诊断中', PAUSED: '已暂停', REVOKED: '已撤销',
+};
+const CONN_TEXT: Record<string, string> = { ONLINE: '在线', OFFLINE: '离线', UNKNOWN: '未知（无新鲜活性证据）' };
+const QUALITY_TEXT: Record<string, string> = { GOOD: '有效', UNCERTAIN: '待核/不确定', BAD: '异常', MISSING: '缺失' };
+const FRESH_TEXT: Record<string, string> = { FRESH: '新鲜', STALE: '陈旧', MISSING: '缺失', UNKNOWN: '时间未知' };
+const CAP_STATE_TEXT: Record<string, string> = { NOT_VERIFIED: '未验收', DIAGNOSTIC: '诊断中', ACTIVE: '已投用', PAUSED: '已暂停' };
+const diagSignalValue = (o: DiagnosticSignal): string => {
+  if (o.quality === 'MISSING') return '缺失（非 0）';
+  if (o.valueKind === 'NUMBER') return o.numberValue === null ? '—' : formatNumber(o.numberValue, o.unit ?? '');
+  if (o.valueKind === 'BOOL') return o.boolValue === null ? '—' : o.boolValue ? '是' : '否';
+  return o.enumValue ?? '—';
+};
 
 const notice = ref('');
 const actionError = ref('');
@@ -176,6 +191,45 @@ const valueText = (attribute: string, v: unknown) => pendingValueZh(attribute, v
         </ul>
       </section>
 
+      <section class="r9-card" data-testid="rf01-diagnostics-panel">
+        <h3>REAL 准入与隔离诊断观测 <small>独立诊断域（不计入正式首页 KPI、累计计量与维护账本）</small></h3>
+        <template v-if="diagnostics.data.value?.commissioning">
+          <div class="r9-kpis" data-testid="rf01-diag-dimensions">
+            <span>准入状态 <b>{{ COMM_STATE_TEXT[diagnostics.data.value.commissioning.state] ?? diagnostics.data.value.commissioning.state }}</b></span>
+            <span>运行身份 <b>{{ diagnostics.data.value.commissioning.runtimeId }}</b></span>
+            <span>版本 <b>绑定 v{{ diagnostics.data.value.commissioning.bindingRevision }} / 配置 v{{ diagnostics.data.value.commissioning.configRevision }}</b></span>
+            <span>连接状态 <b>{{ diagnostics.data.value.connection ? (CONN_TEXT[diagnostics.data.value.connection.connectivity] ?? diagnostics.data.value.connection.connectivity) : '未连接' }}</b></span>
+            <span>订阅就绪 <b>{{ diagnostics.data.value.connection ? (diagnostics.data.value.connection.subscriptionReady ? '就绪' : '未就绪') : '—' }}</b></span>
+            <span>最近源采集 <b>{{ diagnostics.data.value.connection?.lastSourceReadAt ? formatCloudTime(diagnostics.data.value.connection.lastSourceReadAt) : '无记录' }}</b></span>
+            <span>源采集错误 <b>{{ diagnostics.data.value.connection?.sourceReadErrors ?? 0 }}</b></span>
+          </div>
+          <p v-if="diagnostics.data.value.commissioning.syntheticFixture" class="form-hint">隔离合成测试身份（synthetic fixture），非真实生产设备。</p>
+          <p v-if="diagnostics.data.value.commissioning.pauseReason" class="form-hint">暂停/撤销原因：{{ diagnostics.data.value.commissioning.pauseReason }}</p>
+          <ul v-if="diagnostics.data.value.commissioning.capabilities.length" class="r9-issues" data-testid="rf01-diag-capabilities">
+            <li v-for="c in diagnostics.data.value.commissioning.capabilities" :key="c.capabilityKey">
+              <span class="r9-tag" :class="c.state === 'ACTIVE' ? 'ok' : c.state === 'DIAGNOSTIC' ? 'warn' : 'none'">{{ CAP_STATE_TEXT[c.state] ?? c.state }}</span>
+              <b>{{ c.capabilityKey }}</b>
+              <small>绑定 v{{ c.bindingRevision }} / 配置 v{{ c.configRevision }}<template v-if="c.evidenceRef"> · 依据 {{ c.evidenceRef }}</template></small>
+            </li>
+          </ul>
+          <div v-if="diagnostics.data.value.observations.length" class="data-table-wrap">
+            <table class="data-table stack-table" data-testid="rf01-diag-observations">
+              <thead><tr><th>信号</th><th>观测值</th><th>质量 / 新鲜度</th><th>观测时间（依据）</th></tr></thead>
+              <tbody>
+                <tr v-for="o in diagnostics.data.value.observations" :key="o.signalCode" :data-signal="o.signalCode">
+                  <td data-label="信号"><code>{{ o.signalCode }}</code></td>
+                  <td data-label="观测值"><b>{{ diagSignalValue(o) }}</b></td>
+                  <td data-label="质量"><span class="r9-tag" :class="o.quality === 'GOOD' && o.freshness === 'FRESH' ? 'ok' : o.quality === 'MISSING' ? 'none' : 'warn'">{{ QUALITY_TEXT[o.quality] ?? o.quality }} · {{ FRESH_TEXT[o.freshness] ?? o.freshness }}</span></td>
+                  <td data-label="时间">{{ o.observedAt ? formatCloudTime(o.observedAt) : '时间未知' }} <small>({{ o.timeBasis }})</small></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p v-else class="form-hint">尚无 REAL 诊断观测数据。</p>
+        </template>
+        <p v-else class="form-hint" data-testid="rf01-diag-empty">当前资产未登记 REAL V2 准入记录（仅允许通过受控部署 CLI 创建与审批）。</p>
+      </section>
+
       <section class="r9-card" data-testid="r9-ready-nameplate">
         <h3>铭牌参数、实际位置与其他待确认属性</h3>
         <ul class="r9-pending">
@@ -256,7 +310,7 @@ const valueText = (attribute: string, v: unknown) => pendingValueZh(attribute, v
       </section>
 
       <section v-if="pendingMeters.length" class="r9-card" data-testid="r9-ready-trust">
-        <h3>计数异常待确认 <small>计数低于可信累计：恢复后自动解除；确属 PLC 计数复位需管理员确认</small></h3>
+        <h3>计数异常待确认 <small>REAL 计数低于可信累计将持续保持待确认状态与证据，须管理员核实后确认复位（不会因读数回升自动解除）</small></h3>
         <ul class="r9-issues">
           <li v-for="m in pendingMeters" :key="m.id + m.sourceMode"><span class="r9-tag" :class="sourceModeBadge(m.sourceMode).tone">{{ sourceModeBadge(m.sourceMode).text }}</span>
             <b>{{ meterTitle(m.meterCode) }}</b> <small>可信累计 {{ formatNumber(m.accumulated) }} · 当前原始值 {{ formatNumber(m.pendingRawValue ?? null) }} · 自 {{ formatCloudTime(m.pendingSince ?? null) }}</small>

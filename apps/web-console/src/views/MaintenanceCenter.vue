@@ -6,7 +6,7 @@ import { computed, ref } from 'vue';
 import { useQuery } from '@tanstack/vue-query';
 import { useRouter } from 'vue-router';
 import { RefreshCw } from 'lucide-vue-next';
-import { getCenter, filterCenter, sourceModeBadge, statusView, daysLeftText, CATEGORY_TEXT, type CenterFilter, type CenterRow } from '../cloud/maintenance';
+import { getCenter, getWorkOrder, filterCenter, sourceModeBadge, statusView, daysLeftText, CATEGORY_TEXT, WO_TYPE_TEXT, type CenterFilter, type CenterRow, type WorkOrder } from '../cloud/maintenance';
 import { zh, errorZh, equipmentTypeName, STAGE_ZH, WO_STATUS_ZH, APPROVAL_ZH } from '../cloud/zh';
 import { formatCloudTime as fmt } from '../cloud/format';
 const formatCloudTime = (v: string | null | undefined) => fmt(v ?? undefined);
@@ -34,6 +34,12 @@ const alerts = computed(() => (center.data.value?.alerts ?? []).filter((a) => a.
 const orders = computed(() => (center.data.value?.workOrders ?? []).filter((w) => w.status !== 'COMPLETED' && w.status !== 'CANCELLED' && modeOk(w.sourceMode) && (!f.value.asset || w.assetId === f.value.asset)));
 const errorText = (e: unknown) => errorZh(e, 'load');
 const open = (assetId: string) => router.push(`/assets/${encodeURIComponent(assetId)}`);
+const selectedOrderId = ref<string | null>(null);
+const selectedOrder = useQuery<WorkOrder>({
+  queryKey: computed(() => ['rf01-wo-detail', selectedOrderId.value]),
+  queryFn: () => getWorkOrder(selectedOrderId.value!),
+  enabled: computed(() => !!selectedOrderId.value),
+});
 </script>
 <template>
   <section class="workspace-page maintenance-center" data-testid="maintenance-center">
@@ -89,7 +95,28 @@ const open = (assetId: string) => router.push(`/assets/${encodeURIComponent(asse
         </section>
         <section class="r9-card" data-testid="mc-orders">
           <h3>未完成工单 <small>{{ orders.length }}</small></h3>
-          <ul class="r9-issues"><li v-for="w in orders" :key="w.id"><span class="r9-tag" :class="sourceModeBadge(w.sourceMode).tone">{{ sourceModeBadge(w.sourceMode).text }}</span><b>{{ w.code }}</b><small>{{ w.title }} · {{ zh(WO_STATUS_ZH, w.status) }} · {{ w.assignedTo ?? '未分配' }}</small><button class="ghost-action" @click="open(w.assetId)">前往资产</button></li></ul>
+          <ul class="r9-issues"><li v-for="w in orders" :key="w.id"><span class="r9-tag" :class="sourceModeBadge(w.sourceMode).tone">{{ sourceModeBadge(w.sourceMode).text }}</span><b>{{ w.code }}</b><small>{{ w.title }} · {{ zh(WO_STATUS_ZH, w.status) }} · {{ w.assignedTo ?? '未分配' }}</small><button class="ghost-action" data-testid="mc-wo-detail-open" @click="selectedOrderId = w.id">工单详情</button><button class="ghost-action" @click="open(w.assetId)">前往资产</button></li></ul>
+        </section>
+      </div>
+      <div v-if="selectedOrderId" class="modal-backdrop" @click.self="selectedOrderId = null">
+        <section class="workspace-modal" data-testid="mc-wo-detail">
+          <h2>工单详情</h2>
+          <p v-if="selectedOrder.isLoading.value" class="form-hint">正在读取工单…</p>
+          <p v-else-if="selectedOrder.isError.value" class="form-error">{{ errorText(selectedOrder.error.value) }}</p>
+          <dl v-else-if="selectedOrder.data.value" class="wo-detail-grid">
+            <div><dt>工单编号</dt><dd><b>{{ selectedOrder.data.value.code }}</b></dd></div>
+            <div><dt>类型 / 状态</dt><dd>{{ zh(WO_TYPE_TEXT, selectedOrder.data.value.type) }} · {{ zh(WO_STATUS_ZH, selectedOrder.data.value.status) }}</dd></div>
+            <div><dt>数据来源</dt><dd>{{ sourceModeBadge(selectedOrder.data.value.sourceMode).text }}</dd></div>
+            <div><dt>标题</dt><dd>{{ selectedOrder.data.value.title }}</dd></div>
+            <div><dt>说明</dt><dd>{{ selectedOrder.data.value.description || '—' }}</dd></div>
+            <div><dt>负责人 / 周期</dt><dd>{{ selectedOrder.data.value.assignedTo ?? '未分配' }} · 第 {{ selectedOrder.data.value.cycleNo ?? '—' }} 周期</dd></div>
+            <div><dt>创建时间</dt><dd>{{ formatCloudTime(selectedOrder.data.value.createdAt) }}</dd></div>
+            <div><dt>版本</dt><dd>v{{ selectedOrder.data.value.version }}</dd></div>
+          </dl>
+          <div class="modal-actions">
+            <button v-if="selectedOrder.data.value" class="ghost-action" @click="open(selectedOrder.data.value.assetId)">前往所属资产</button>
+            <button class="primary-action" @click="selectedOrderId = null">关闭</button>
+          </div>
         </section>
       </div>
       <p class="cell-sub">生成于 {{ formatCloudTime(center.data.value.generatedAt) }}</p>

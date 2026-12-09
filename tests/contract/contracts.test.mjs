@@ -72,3 +72,67 @@ test('REST inventory extension and frozen MQTT bindings remain compatible', asyn
     assert.deepEqual(Object.keys(channel.messages), meta.kinds);
   }
 });
+
+test('V2 minimal wire contracts and AsyncAPI V2 pass standards parsers and strict schema validation', async () => {
+  const spec = await read('contracts/asyncapi/edge-mqtt-v2.yaml');
+  const parser = new Parser();
+  const result = await parser.parse(spec);
+  assert.deepEqual(
+    result.diagnostics.filter((d) => d.severity === 0),
+    []
+  );
+  assert.ok(result.document);
+
+  const ajv = new Ajv({ strict: true });
+  formats(ajv);
+  for (const name of await readdir('contracts/schemas/v2'))
+    ajv.addSchema(await read(`contracts/schemas/v2/${name}`));
+  const validate = ajv.getSchema('https://contracts.invalid/crane/v2/envelope.json');
+  const now = '2026-12-09T10:00:00Z';
+  const base = {
+    schemaVersion: 2,
+    messageId: 'msg-v2-1',
+    tenantId: 'tenant-test',
+    projectId: 'proj-test',
+    deviceId: 'EDGE-SYN-001',
+    runtimeInstanceId: 'inst-1',
+    bindingRevision: 1,
+    configRevision: 1,
+    bootId: 'boot-1',
+    bootSeq: 1,
+    sequence: 1,
+    sentAt: now,
+    correlationId: '',
+  };
+  const birth = {
+    ...base,
+    kind: 'BIRTH',
+    payload: { edgeHealth: 'OK', controllerHealth: 'OK', sensorHealth: 'OK', softwareVersion: 'v2-rc', sourceNamespace: 'http.v1_2.syn' },
+  };
+  assert.ok(validate(birth), JSON.stringify(validate.errors));
+  assert.equal(validate({ ...birth, schemaVersion: 1 }), false);
+  assert.equal(validate({ ...birth, bindingRevision: 0 }), false);
+  assert.equal(validate({ ...birth, unknown: 1 }), false);
+
+  const snapshot = {
+    ...base,
+    kind: 'SNAPSHOT',
+    payload: {
+      sourceNamespace: 'http.v1_2.syn',
+      sourceEpoch: 'ep-1',
+      observations: [
+        { signalCode: 'position.x', valueKind: 'NUMBER', numberValue: 12.5, enumValue: null, boolValue: null, unit: 'm', quality: 'GOOD', observedAt: now, sourceTime: null, timeBasis: 'VERIFIED_READ' },
+      ],
+    },
+  };
+  assert.ok(validate(snapshot), JSON.stringify(validate.errors));
+  assert.equal(validate({ ...snapshot, payload: { ...snapshot.payload, extra: 1 } }), false);
+
+  const ack = {
+    ...base,
+    kind: 'DATA_ACK',
+    payload: { sourceMessageId: 'msg-v2-1', sourcePayloadDigest: 'a'.repeat(64), result: 'STORED', code: 'OK', duplicate: false },
+  };
+  assert.ok(validate(ack), JSON.stringify(validate.errors));
+  assert.equal(validate({ ...ack, payload: { ...ack.payload, sourcePayloadDigest: 'not-hex' } }), false);
+});
