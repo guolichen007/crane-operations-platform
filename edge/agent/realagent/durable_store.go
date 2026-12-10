@@ -14,6 +14,7 @@ import (
 
 	contractv2 "github.com/guolichen007/crane-operations-platform/contracts/go/v2"
 	"github.com/guolichen007/crane-operations-platform/internal/platform/atomicfile"
+	"github.com/guolichen007/crane-operations-platform/internal/platform/filelock"
 )
 
 var (
@@ -61,7 +62,7 @@ type persistedEnvelope struct {
 type FileReliableStore struct {
 	mu          sync.Mutex
 	path        string
-	lockPath    string
+	lock        *filelock.Lock
 	budgetBytes int64
 	state       persistedState
 }
@@ -74,16 +75,14 @@ func OpenFileReliableStore(dir string, budgetBytes int64) (*FileReliableStore, e
 		return nil, err
 	}
 	lockPath := filepath.Join(dir, "store.lock")
-	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	fl, err := filelock.TryLock(lockPath)
 	if err != nil {
 		return nil, fmt.Errorf("reliable store directory locked by another instance (%s): %w", lockPath, err)
 	}
-	_, _ = fmt.Fprintf(lf, "pid=%d\n", os.Getpid())
-	_ = lf.Close()
-	cleanupLock := true
+	releaseLock := true
 	defer func() {
-		if cleanupLock {
-			_ = os.Remove(lockPath)
+		if releaseLock {
+			_ = fl.Unlock()
 		}
 	}()
 	path := filepath.Join(dir, "reliable_store.json")
@@ -117,10 +116,10 @@ func OpenFileReliableStore(dir string, budgetBytes int64) (*FileReliableStore, e
 			}
 		}
 	}
-	cleanupLock = false
+	releaseLock = false
 	return &FileReliableStore{
 		path:        path,
-		lockPath:    lockPath,
+		lock:        fl,
 		budgetBytes: budgetBytes,
 		state:       st,
 	}, nil
@@ -349,12 +348,10 @@ func (s *FileReliableStore) Depth(_ context.Context) (int64, error) {
 func (s *FileReliableStore) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.lockPath != "" {
-		err := os.Remove(s.lockPath)
-		s.lockPath = ""
-		if err != nil && !os.IsNotExist(err) {
-			return err
-		}
+	if s.lock != nil {
+		err := s.lock.Unlock()
+		s.lock = nil
+		return err
 	}
 	return nil
 }

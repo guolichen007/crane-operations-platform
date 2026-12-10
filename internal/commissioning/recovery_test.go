@@ -2,8 +2,10 @@ package commissioning_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -99,5 +101,39 @@ func TestRF03R07StartupRecoveryGatePersistentFilesAndNormalRestart(t *testing.T)
 	// Now EDGE-R07-02 is PAUSED (transient pause -> retryable, NOT authorized until manual operator verification)!
 	if _, err := commissioning.AuthorizeIngest(ctx, db, env2); !commissioning.IsTransientPause(err) {
 		t.Fatalf("post-restore frozen EDGE-R07-02 must return ErrTemporarilyPaused, got %v", err)
+	}
+
+	// 5. R-F04 P1-06: Verify FreezeAllRealAfterRestore wrote persistent audit_logs record with actor & request_id!
+	var auditActor, auditReqID, auditResult string
+	if err := db.QueryRowContext(ctx, `SELECT user_id, request_id, result FROM audit_logs WHERE action='real_post_restore_freeze' ORDER BY id DESC LIMIT 1`).
+		Scan(&auditActor, &auditReqID, &auditResult); err != nil {
+		t.Fatalf("expected persistent audit_logs row for real_post_restore_freeze: %v", err)
+	}
+	if auditActor != "ops-admin" || auditReqID != "startup-restore-restore-20261209-01" || auditResult != "frozen_runtimes:2" {
+		t.Fatalf("unexpected freeze audit record: actor=%q reqId=%q result=%q", auditActor, auditReqID, auditResult)
+	}
+
+	// 6. R-F04 P1-06: Concurrent AppendExternalRevocationFile calls must serialize cleanly with ZERO lost updates!
+	concPath := filepath.Join(t.TempDir(), "conc-revocations.json")
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 1; i <= 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, err := commissioning.AppendExternalRevocationFile(concPath, fmt.Sprintf("EDGE-CONC-%02d", idx), "sec-ops", "concurrent-revoke", now)
+			if err != nil {
+				errs <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent AppendExternalRevocationFile failed: %v", err)
+	}
+	loaded, err := commissioning.LoadExternalRevocationFile(concPath)
+	if err != nil || loaded != 8 {
+		t.Fatalf("expected all 8 concurrent revocations preserved, got loaded=%d err=%v", loaded, err)
 	}
 }

@@ -30,6 +30,14 @@ func TestSQLiteReliableStoreEnginePragmasDurabilityAndMigrationR08(t *testing.T)
 	if !sqliteVersionAtLeast(diag.Version, 3, 51, 3) {
 		t.Fatalf("SQLite version %s below 3.51.3 WAL-reset fix floor", diag.Version)
 	}
+	plan, err := st.ExplainNextPendingPlan(ctx)
+	if err != nil {
+		t.Fatalf("ExplainNextPendingPlan failed: %v", err)
+	}
+	t.Logf("R08 NextPending EXPLAIN QUERY PLAN: %s", plan)
+	if !strings.Contains(plan, "stream_heads") || strings.Contains(plan, "SCAN o") || strings.Contains(plan, "SCAN outbox_items") {
+		t.Fatalf("NextPending query plan must index stream_heads without scanning outbox_items: %s", plan)
+	}
 
 	// 1. S02: Second instance on same directory MUST be refused!
 	if _, err := OpenSQLiteReliableStore(dir, 4*1024*1024); err == nil {
@@ -115,21 +123,52 @@ func TestSQLiteReliableStoreEnginePragmasDurabilityAndMigrationR08(t *testing.T)
 		t.Fatalf("corrupted SQLite DB must fail closed with ErrStoreCorrupted, got %v", err)
 	}
 
-	// 7. Quota enforcement: tiny 1 MiB budget refuses 1.1 MiB payload without dropping existing PENDING.
+	// 7. Quota enforcement: tiny 1 MiB budget refuses 1.1 MiB payload AND tight incremental 160 KiB budget
+	// refuses overflow once SQLite+WAL hits cap without dropping any existing PENDING item.
 	qDir := filepath.Join(t.TempDir(), "EDGE-QUOTA")
 	qs, err := OpenSQLiteReliableStore(qDir, 1024*1024)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer qs.Close()
 	big := bytes.Repeat([]byte("A"), 1100*1024)
 	if err := qs.CommitFactsAndCursor(ctx, "stream:big", "ep-1", "", "c1", []OutboxItem{{
 		StreamKey: "stream:big", MessageID: "m-big", Topic: "crane/v2/t/p/EDGE-QUOTA/meter", Payload: big, Digest: contractv2.PayloadDigest(big), CreatedAt: time.Now().UTC(), State: "PENDING",
 	}}); !errors.Is(err, ErrDiskBudgetFull) {
 		t.Fatalf("expected ErrDiskBudgetFull, got %v", err)
 	}
+	_ = qs.Close()
 
-	// 8. Explicit FileReliableStore -> SQLiteReliableStore migration with lossless reconciliation & intact source.
+	tightDir := filepath.Join(t.TempDir(), "EDGE-TIGHT-QUOTA")
+	ts, err := OpenSQLiteReliableStore(tightDir, 128*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ts.Close()
+	chunk := bytes.Repeat([]byte("Q"), 20*1024)
+	var committedTight int64
+	var hitLimit bool
+	for i := 0; i < 20; i++ {
+		err := ts.CommitFactsAndCursor(ctx, "stream:tight", "ep-1", "", "", []OutboxItem{{
+			StreamKey: "stream:tight", MessageID: fmt.Sprintf("m-tight-%d", i), Topic: "crane/v2/t/p/EDGE-QUOTA/meter", Payload: chunk, Digest: contractv2.PayloadDigest(chunk), CreatedAt: time.Now().UTC(), State: "PENDING",
+		}})
+		if errors.Is(err, ErrDiskBudgetFull) {
+			hitLimit = true
+			break
+		}
+		if err != nil {
+			t.Fatalf("unexpected tight quota err at %d: %v", i, err)
+		}
+		committedTight++
+	}
+	if !hitLimit || committedTight == 0 {
+		t.Fatalf("expected tight 128KiB budget to accept >=1 items then fail closed with ErrDiskBudgetFull, committed=%d hitLimit=%v", committedTight, hitLimit)
+	}
+	if depthTight, _ := ts.Depth(ctx); depthTight != committedTight {
+		t.Fatalf("tight quota rejection must preserve all %d PENDING items, got %d", committedTight, depthTight)
+	}
+
+	// 8. Unmigrated FileReliableStore guard + Explicit FileReliableStore -> SQLiteReliableStore migration
+	// covering PENDING + REJECTED quarantine with full reconciliation & intact source.
 	fileDir := filepath.Join(t.TempDir(), "file-src")
 	sqlDst := filepath.Join(t.TempDir(), "sql-dst")
 	fStore, err := OpenFileReliableStore(fileDir, 4*1024*1024)
@@ -137,16 +176,26 @@ func TestSQLiteReliableStoreEnginePragmasDurabilityAndMigrationR08(t *testing.T)
 		t.Fatal(err)
 	}
 	mp := []byte(`{"fact":"mig-1"}`)
-	if err := fStore.CommitFactsAndCursor(ctx, "event:syn", "ep-m", "", "cur-m9", []OutboxItem{{
-		StreamKey: "event:syn", MessageID: "mig-msg-1", Topic: "crane/v2/t/p/EDGE-MIG/alarm", Payload: mp, Digest: contractv2.PayloadDigest(mp), CreatedAt: time.Now().UTC(), State: "PENDING",
-	}}); err != nil {
+	rp := []byte(`{"fact":"mig-rej"}`)
+	if err := fStore.CommitFactsAndCursor(ctx, "event:syn", "ep-m", "", "cur-m9", []OutboxItem{
+		{StreamKey: "event:syn", MessageID: "mig-msg-1", Topic: "crane/v2/t/p/EDGE-MIG/alarm", Payload: mp, Digest: contractv2.PayloadDigest(mp), CreatedAt: time.Now().UTC(), State: "PENDING"},
+		{StreamKey: "event:syn", MessageID: "mig-rej-1", Topic: "crane/v2/t/p/EDGE-MIG/alarm", Payload: rp, Digest: contractv2.PayloadDigest(rp), CreatedAt: time.Now().UTC(), State: "PENDING"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fStore.ApplyAck(ctx, contractv2.DataAckPayload{SourceMessageId: "mig-rej-1", SourcePayloadDigest: contractv2.PayloadDigest(rp), Result: "REJECTED", Code: "UNIT_MISMATCH"}); err != nil {
 		t.Fatal(err)
 	}
 	_ = fStore.Close()
 
-	migrated, err := MigrateFileToSQLite(ctx, fileDir, sqlDst, 4*1024*1024)
-	if err != nil || migrated != 1 {
-		t.Fatalf("MigrateFileToSQLite failed: migrated=%d err=%v", migrated, err)
+	// Opening SQLite directly on an unmigrated FileReliableStore directory MUST fail closed!
+	if _, err := OpenSQLiteReliableStore(fileDir, 4*1024*1024); !errors.Is(err, ErrUnmigratedFileStore) {
+		t.Fatalf("expected ErrUnmigratedFileStore when switching directly without migration, got %v", err)
+	}
+
+	rep, err := MigrateFileToSQLite(ctx, fileDir, sqlDst, 4*1024*1024)
+	if err != nil || rep.MigratedItems != 2 || rep.PendingItems != 1 || rep.QuarantinedItems != 1 || rep.CursorsMigrated != 1 {
+		t.Fatalf("MigrateFileToSQLite failed: rep=%+v err=%v", rep, err)
 	}
 	if _, err := os.Stat(filepath.Join(fileDir, "reliable_store.json")); err != nil {
 		t.Fatalf("migration must keep original FileReliableStore intact: %v", err)

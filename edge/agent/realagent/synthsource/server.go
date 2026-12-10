@@ -56,17 +56,30 @@ type EventItem struct {
 	Text         string  `json:"text"`
 }
 
+type ActiveAlarmItem struct {
+	ConditionKey string  `json:"conditionKey"`
+	InstanceID   string  `json:"instanceId"`
+	Severity     string  `json:"severity"`
+	Code         string  `json:"code"`
+	Text         string  `json:"text"`
+	OccurredAt   *string `json:"occurredAt,omitempty"`
+	TimeBasis    string  `json:"timeBasis"`
+}
+
 type DeviceFixture struct {
-	AssetDeviceID    string
-	SourceEpoch      string
-	ControllerHealth string
-	SensorHealth     string
-	Signals          map[string]SignalState
-	Meters           []MeterState
-	Events           []EventItem
-	MinValidCursor   int // cursors below this return HTTP 410 Gone
-	Delay            time.Duration
-	FailStatus       int // if non-zero, returns this HTTP error status
+	AssetDeviceID         string
+	SourceEpoch           string
+	ControllerHealth      string
+	SensorHealth          string
+	Signals               map[string]SignalState
+	Meters                []MeterState
+	Events                []EventItem
+	ActiveAlarms          []ActiveAlarmItem
+	AlarmStateComplete    *bool // nil defaults to true
+	AlarmStateUnsupported bool
+	MinValidCursor        int // cursors below this return HTTP 410 Gone
+	Delay                 time.Duration
+	FailStatus            int // if non-zero, returns this HTTP error status
 }
 
 type Server struct {
@@ -122,14 +135,15 @@ func (s *Server) Handler() http.Handler {
 		}
 		s.ReadCount.Add(1)
 
-		// Expected paths: /api/crane/v1/devices/{assetId}/{snapshot|meters|events}
+		// Expected paths: /api/crane/v1/devices/{assetId}/{snapshot|meters|events|alarms/active}
 		trimmed := strings.TrimPrefix(r.URL.Path, "/api/crane/v1/devices/")
 		parts := strings.Split(trimmed, "/")
-		if len(parts) != 2 {
+		if len(parts) < 2 || len(parts) > 3 {
 			http.NotFound(w, r)
 			return
 		}
-		assetID, kind := parts[0], parts[1]
+		assetID := parts[0]
+		kind := strings.Join(parts[1:], "/")
 
 		s.mu.RLock()
 		dev, ok := s.devices[assetID]
@@ -150,6 +164,12 @@ func (s *Server) Handler() http.Handler {
 		}
 		meters := append([]MeterState(nil), dev.Meters...)
 		events := append([]EventItem(nil), dev.Events...)
+		activeAlarms := append([]ActiveAlarmItem(nil), dev.ActiveAlarms...)
+		alarmStateComplete := true
+		if dev.AlarmStateComplete != nil {
+			alarmStateComplete = *dev.AlarmStateComplete
+		}
+		alarmStateUnsupported := dev.AlarmStateUnsupported
 		minCur := dev.MinValidCursor
 		s.mu.RUnlock()
 
@@ -228,6 +248,32 @@ func (s *Server) Handler() http.Handler {
 				"nextCursor":    nextCursor,
 				"hasMore":       hasMore,
 				"events":        filtered,
+			})
+		case "alarms/active":
+			if alarmStateUnsupported {
+				http.NotFound(w, r)
+				return
+			}
+			through := strconv.Itoa(len(events))
+			if through == "0" && minCur > 0 {
+				through = strconv.Itoa(minCur)
+			}
+			for i := range activeAlarms {
+				if activeAlarms[i].TimeBasis == "" {
+					activeAlarms[i].TimeBasis = "SOURCE_TIME"
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"schemaVersion":    "1.2-ext",
+				"assetDeviceId":    assetID,
+				"deviceId":         assetID,
+				"sourceEpoch":      epoch,
+				"scope":            "default",
+				"snapshotId":       fmt.Sprintf("syn-snap-%s-%s", epoch, through),
+				"complete":         alarmStateComplete,
+				"asOf":             time.Now().UTC().Format(time.RFC3339Nano),
+				"throughCursor":    through,
+				"activeConditions": activeAlarms,
 			})
 		default:
 			http.NotFound(w, r)

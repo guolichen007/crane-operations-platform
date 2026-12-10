@@ -57,10 +57,10 @@ func ConfirmCounterReset(ctx context.Context, db *sql.DB, assetID, meterID strin
 	}
 	var trust string
 	var since sql.NullTime
-	var firstText, lastPendingText, accText sql.NullString
-	err = tx.QueryRowContext(ctx, `SELECT trust_state, pending_since, pending_first_raw::text, pending_last_raw::text, accumulated::text
+	var firstText, lastPendingText, accText, pendingEpoch, pendingSourceSeq sql.NullString
+	err = tx.QueryRowContext(ctx, `SELECT trust_state, pending_since, pending_first_raw::text, pending_last_raw::text, accumulated::text, pending_counter_epoch, pending_source_seq
 FROM meter_states WHERE meter_id=$1 AND source_mode=$2 FOR UPDATE`, meterID, in.SourceMode).
-		Scan(&trust, &since, &firstText, &lastPendingText, &accText)
+		Scan(&trust, &since, &firstText, &lastPendingText, &accText, &pendingEpoch, &pendingSourceSeq)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -105,12 +105,18 @@ VALUES($1,$2,$3,'RESET_CONFIRMED',$4,$5::numeric,$6::numeric,$7::numeric,$8::num
 	if _, err = tx.ExecContext(ctx, `UPDATE meter_states SET
 last_raw_value=$3::numeric, last_raw_text=$3,
 accumulated=$4::numeric, accumulated_text=$4,
-trust_state='OK', pending_since=NULL, pending_first_raw=NULL, pending_last_raw=NULL, updated_at=now()
-WHERE meter_id=$1 AND source_mode=$2`, meterID, in.SourceMode, lastPendingStr, afterStr); err != nil {
+last_counter_epoch=COALESCE($5, last_counter_epoch),
+last_source_seq=COALESCE($6, last_source_seq),
+trust_state='OK', pending_since=NULL, pending_first_raw=NULL, pending_last_raw=NULL,
+pending_counter_epoch=NULL, pending_source_seq=NULL, updated_at=now()
+WHERE meter_id=$1 AND source_mode=$2`, meterID, in.SourceMode, lastPendingStr, afterStr, pendingEpoch, pendingSourceSeq); err != nil {
 		return err
 	}
 	if err = auditlog.Write(ctx, tx, auditlog.Event{Actor: actor, Project: project, Action: "meter_counter_reset_confirmed", Result: "success:" + in.SourceMode, RequestID: requestID,
-		Change: map[string]any{"meter": meterID, "accumulatedBefore": accStr, "accumulatedAfter": afterStr, "resetBaseline": resetBase.String(), "reason": reason}}); err != nil {
+		Change: map[string]any{
+			"meter": meterID, "accumulatedBefore": accStr, "accumulatedAfter": afterStr,
+			"resetBaseline": resetBase.String(), "counterEpoch": pendingEpoch.String, "sourceSeq": pendingSourceSeq.String, "reason": reason,
+		}}); err != nil {
 		return err
 	}
 	return tx.Commit()

@@ -29,6 +29,9 @@ writeFileSync(join(directory, 'mosquitto.conf'), readFileSync('deploy/mosquitto/
 const httpWebroot = join(directory, 'http-webroot/.well-known/acme-challenge');
 mkdirSync(httpWebroot, { recursive: true, mode: 0o755 });
 writeFileSync(join(httpWebroot, 'fixture-http01'), 'fixture-http01', { mode: 0o644 });
+const recoveryDir = join(directory, 'recovery');
+mkdirSync(recoveryDir, { recursive: true, mode: 0o755 });
+writeFileSync(join(recoveryDir, 'external-revocations.json'), JSON.stringify({ schemaVersion: 1, revoked: {} }, null, 2) + '\n', { mode: 0o644 });
 writeFileSync(join(directory, 'ingress.conf'), fixtureIngress(webPort, httpPort));
 const fixtureProject = `crane-a1-prod-${process.pid}`;
 if (fixtureProject === productionProject) throw Error('Anonymous fixture must not use the production project');

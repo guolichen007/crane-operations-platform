@@ -18,6 +18,11 @@ for folder in cloud broker ingress; do
   chmod 0600 "/fixture/$folder/"*.key
 done
 chown -R 10001:10001 /fixture/cloud
+if [ -d /fixture/recovery ]; then
+  chmod 0755 /fixture/recovery
+  chown -R 10001:10001 /fixture/recovery
+  chmod 0644 /fixture/recovery/*.json
+fi
 chown -R 1883:1883 /fixture/broker
 chmod -R u=rwX,go= /fixture/devices
 chmod 0644 /fixture/ingress.conf /fixture/mosquitto.conf

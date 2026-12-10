@@ -587,4 +587,39 @@ VALUES('MD-RF03-5','ASSET-SYN-005','TP-RF03-5','hoist.cycles','cycles','CUMULATI
 		t.Fatalf("EDGE-SYN-005 should resume cleanly after normal restart, got %v", err)
 	}
 	t.Log("PROOF C PASS: Formal commissioning CLI + ApplyStartupRecoveryGate enforced external revocation & post-restore freeze")
+
+	// =========================================================================
+	// PROOF D (R08 / P1-09): Real `real-agent migrate-store` CLI Binary
+	// =========================================================================
+	migSrc := filepath.Join(t.TempDir(), "file-src")
+	migDst := filepath.Join(t.TempDir(), "sqlite-dst")
+	fStore, err := realagent.OpenFileReliableStore(migSrc, 4*1024*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pBytes := []byte(`{"mig":"cli-proof"}`)
+	if err := fStore.CommitFactsAndCursor(ctx, "event:syn.mig", "ep-mig", "", "cur-7", []realagent.OutboxItem{{
+		StreamKey: "event:syn.mig", MessageID: "mig-cli-1", Topic: "crane/v2/tenant-syn/P-SYN/EDGE-SYN-005/alarm",
+		Payload: pBytes, Digest: contractv2.PayloadDigest(pBytes), CreatedAt: time.Now().UTC(), State: "PENDING",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	_ = fStore.Close()
+
+	migOut, err := exec.Command(realAgentBin, "migrate-store",
+		"--from-file-dir", migSrc,
+		"--to-sqlite-dir", migDst,
+		"--disk-budget-bytes", "4194304",
+	).CombinedOutput()
+	if err != nil {
+		t.Fatalf("real-agent migrate-store CLI failed: %v\n%s", err, string(migOut))
+	}
+	var migRep realagent.MigrationReport
+	if err := json.Unmarshal(migOut, &migRep); err != nil {
+		t.Fatalf("decode migrate-store JSON report: %v\n%s", err, string(migOut))
+	}
+	if migRep.MigratedItems != 1 || migRep.PendingItems != 1 || migRep.CursorsMigrated != 1 || migRep.IntegrityCheck != "ok" {
+		t.Fatalf("unexpected migrate-store report: %+v", migRep)
+	}
+	t.Logf("PROOF D PASS: Compiled real-agent migrate-store CLI reconciled FileReliableStore -> SQLite (%s)", migRep.SQLiteVersion)
 }

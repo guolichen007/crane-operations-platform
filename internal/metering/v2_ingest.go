@@ -340,10 +340,17 @@ VALUES($1,'REAL',$2::date,$3,$4,$5::numeric,$6,$7) ON CONFLICT (meter_id, source
 			d.id, *s.BusinessDate, *s.Revision, *s.Finality, valStr, s.FactId, now); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO meter_readings(meter_id,source_mode,runtime_device_id,message_id,boot_id,boot_seq,sequence,sampled_at,raw_value,quality,delta,accumulated,fact_id,source_seq)
+		tagDaily, err := tx.ExecContext(ctx, `INSERT INTO meter_readings(meter_id,source_mode,runtime_device_id,message_id,boot_id,boot_seq,sequence,sampled_at,raw_value,quality,delta,accumulated,fact_id,source_seq)
 VALUES($1,'REAL',$2,$3,$4,$5,$6,$7,$8::numeric,$9,0,0,$10,$11) ON CONFLICT DO NOTHING`,
-			d.id, env.DeviceId, env.MessageId, env.BootId, env.BootSeq, env.Sequence, sampledAt, valStr, s.Quality, s.FactId, s.SourceSeq); err != nil {
+			d.id, env.DeviceId, env.MessageId, env.BootId, env.BootSeq, env.Sequence, sampledAt, valStr, s.Quality, s.FactId, s.SourceSeq)
+		if err != nil {
 			return err
+		}
+		if inserted, _ := tagDaily.RowsAffected(); inserted == 0 {
+			if err := verifyMeterReadingConflict(ctx, tx, d.id, env, s.FactId); err != nil {
+				return err
+			}
+			return nil
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE meter_states SET last_sampled_at=GREATEST(COALESCE(last_sampled_at,$2),$2), last_quality=$3, readings=readings+1, updated_at=$4 WHERE meter_id=$1 AND source_mode='REAL'`,
 			d.id, sampledAt, s.Quality, now)
@@ -375,18 +382,21 @@ VALUES($1,'REAL',$2,$3,$4,$5,$6,$7,$8::numeric,$9,0,0,$10,$11) ON CONFLICT DO NO
 	advance := true
 	holdPending := false
 
+	// R-F04 P0-02: Edge Boot/Sequence fence and SourceSeq ordering are TWO INDEPENDENT checks (never `else if`!).
+	// 1. Edge boot/sequence fence: always rejects older bootSeq, same bootSeq with conflicting bootId,
+	//    or non-increasing sequence on the same bootId.
 	isOutOfOrder := false
-	if s.SourceSeq != nil && lastSourceSeq.Valid && lastSourceSeq.String != "" &&
-		(s.CounterEpoch == nil || !lastEpoch.Valid || *s.CounterEpoch == lastEpoch.String) {
-		// R09: Duplicate or regressed sourceSeq within the same counterEpoch is out-of-order (never advances).
-		if contractv2.CompareDecimalUint(*s.SourceSeq, lastSourceSeq.String) <= 0 {
-			isOutOfOrder = true
-		}
-	} else if lastSeq.Valid {
-		// R09: Reject older bootSeq, same bootSeq with conflicting bootId, or non-increasing sequence.
+	if lastSeq.Valid {
 		if env.BootSeq < lastBootSeq.Int64 ||
 			(env.BootSeq == lastBootSeq.Int64 && lastBootID.Valid && env.BootId != lastBootID.String) ||
 			(env.BootSeq == lastBootSeq.Int64 && env.BootId == lastBootID.String && env.Sequence <= lastSeq.Int64) {
+			isOutOfOrder = true
+		}
+	}
+	// 2. SourceSeq fence: independently rejects duplicate or regressed sourceSeq within the same counterEpoch.
+	if s.SourceSeq != nil && lastSourceSeq.Valid && lastSourceSeq.String != "" &&
+		(s.CounterEpoch == nil || !lastEpoch.Valid || *s.CounterEpoch == lastEpoch.String) {
+		if contractv2.CompareDecimalUint(*s.SourceSeq, lastSourceSeq.String) <= 0 {
 			isOutOfOrder = true
 		}
 	}
@@ -429,17 +439,24 @@ VALUES($1,'REAL',$2,$3,$4,$5,$6,$7,$8,$9,$10::numeric,$11::numeric,NULLIF($12,''
 	if err != nil {
 		return err
 	}
-	// R09: If meter_readings already contained this reading (ON CONFLICT DO NOTHING -> 0 rows), do NOT re-apply accumulation!
+	// R-F04 P0-02: If meter_readings hit UNIQUE(meter_id, source_mode, runtime_device_id, boot_id, sequence),
+	// MUST verify the existing row's fact_id! Same fact_id = idempotent duplicate; different fact_id = REJECTED
+	// (SEQUENCE_CONFLICT) so we NEVER commit source_fact_receipts / ACK STORED without a persisted reading!
 	if inserted, _ := tag.RowsAffected(); inserted == 0 {
+		if err := verifyMeterReadingConflict(ctx, tx, d.id, env, s.FactId); err != nil {
+			return err
+		}
 		return nil
 	}
 
 	if holdPending {
+		// R-F04 P0-01: Persist pending_counter_epoch & pending_source_seq so ConfirmCounterReset() advances both!
 		_, err := tx.ExecContext(ctx, `UPDATE meter_states SET
 last_boot_id=$2, last_boot_seq=$3, last_sequence=$4, last_sampled_at=$5, last_quality=$6, readings=readings+1, updated_at=$7,
-trust_state='DECREASE_PENDING', pending_since=COALESCE(pending_since,$5), pending_first_raw=COALESCE(pending_first_raw,$8::numeric), pending_last_raw=$8::numeric
+trust_state='DECREASE_PENDING', pending_since=COALESCE(pending_since,$5), pending_first_raw=COALESCE(pending_first_raw,$8::numeric), pending_last_raw=$8::numeric,
+pending_counter_epoch=COALESCE($9, pending_counter_epoch), pending_source_seq=COALESCE($10, pending_source_seq)
 WHERE meter_id=$1 AND source_mode='REAL'`,
-			d.id, env.BootId, env.BootSeq, env.Sequence, sampledAt, s.Quality, now, val.String())
+			d.id, env.BootId, env.BootSeq, env.Sequence, sampledAt, s.Quality, now, val.String(), s.CounterEpoch, s.SourceSeq)
 		return err
 	}
 	if advance && val != nil {
@@ -454,6 +471,22 @@ WHERE meter_id=$1 AND source_mode='REAL'`,
 	_, err = tx.ExecContext(ctx, `UPDATE meter_states SET last_quality=$2, readings=readings+1, updated_at=$3 WHERE meter_id=$1 AND source_mode='REAL'`,
 		d.id, s.Quality, now)
 	return err
+}
+
+func verifyMeterReadingConflict(ctx context.Context, tx *sql.Tx, meterID string, env contractv2.Envelope, factID string) error {
+	var existingFact sql.NullString
+	err := tx.QueryRowContext(ctx, `SELECT fact_id FROM meter_readings WHERE meter_id=$1 AND source_mode='REAL' AND runtime_device_id=$2 AND boot_id=$3 AND sequence=$4`,
+		meterID, env.DeviceId, env.BootId, env.Sequence).Scan(&existingFact)
+	if err != nil {
+		return err
+	}
+	if existingFact.Valid && existingFact.String == factID {
+		return nil
+	}
+	return &batchRejectError{
+		code:   "SEQUENCE_CONFLICT",
+		detail: fmt.Sprintf("bootId=%s sequence=%d already persisted for factId=%q (incoming factId=%q)", env.BootId, env.Sequence, existingFact.String, factID),
+	}
 }
 
 func checkOrWaitReceipt(ctx context.Context, tx *sql.Tx, runtimeID, messageID, digest string) (contractv2.DataAckPayload, bool, error) {

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/guolichen007/crane-operations-platform/internal/platform/atomicfile"
+	"github.com/guolichen007/crane-operations-platform/internal/platform/filelock"
 )
 
 // ExternalRevocationRecord is one out-of-band revoked runtime entry stored outside PostgreSQL
@@ -75,7 +76,8 @@ func LoadExternalRevocationFile(path string) (int, error) {
 	return len(flat), nil
 }
 
-// AppendExternalRevocationFile atomically records a revoked runtime into the persistent external manifest.
+// AppendExternalRevocationFile atomically records a revoked runtime into the persistent external manifest
+// under an OS-native cross-process exclusive lock (`<path>.lock`) so concurrent CLI calls never lose updates (R-F04 R07).
 func AppendExternalRevocationFile(path, runtimeID, actor, reason string, now time.Time) (ExternalRevocationManifest, error) {
 	if !idPattern.MatchString(runtimeID) || !strings.HasPrefix(runtimeID, "EDGE-") {
 		return ExternalRevocationManifest{}, fmt.Errorf("%w: runtimeID must be EDGE-*", ErrRequest)
@@ -86,6 +88,14 @@ func AppendExternalRevocationFile(path, runtimeID, actor, reason string, now tim
 	if strings.TrimSpace(reason) == "" {
 		return ExternalRevocationManifest{}, fmt.Errorf("%w: revocation reason required", ErrRequest)
 	}
+	lockCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	fl, err := filelock.LockBlocking(lockCtx, path+".lock")
+	if err != nil {
+		return ExternalRevocationManifest{}, fmt.Errorf("acquire external revocation lock: %w", err)
+	}
+	defer fl.Unlock()
+
 	m := ExternalRevocationManifest{
 		SchemaVersion: 1,
 		Revoked:       map[string]ExternalRevocationRecord{},

@@ -3,7 +3,7 @@
 // with temporary PKI/CRL generated in os.tmpdir(), executes the Go integration suite, and tears
 // everything down cleanly. Never touches production databases, production certs, or dev compose.
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -17,16 +17,19 @@ async function freePort() {
 }
 
 const win = process.platform === 'win32';
-const go = existsSync('tools/.cache/go/bin/go.exe') ? resolve('tools/.cache/go/bin/go.exe') : 'go';
+const localGo = existsSync('tools/.cache/go/bin/go.exe');
+const go = localGo ? resolve('tools/.cache/go/bin/go.exe') : 'go';
 const docker = win && existsSync('C:/Program Files/Docker/Docker/resources/bin/docker.exe')
   ? 'C:/Program Files/Docker/Docker/resources/bin/docker.exe'
   : 'docker';
-const env = {
-  ...process.env,
-  GOCACHE: resolve('tools/.cache/gobuild'),
-  GOMODCACHE: resolve('tools/.cache/gomod'),
-  GOPATH: resolve('tools/.cache/gopath'),
-};
+const env = localGo
+  ? {
+      ...process.env,
+      GOCACHE: resolve('tools/.cache/gobuild'),
+      GOMODCACHE: resolve('tools/.cache/gomod'),
+      GOPATH: resolve('tools/.cache/gopath'),
+    }
+  : { ...process.env };
 
 function run(cmd, args, extraEnv = {}) {
   const r = spawnSync(cmd, args, { stdio: 'inherit', env: { ...env, ...extraEnv } });
@@ -35,6 +38,7 @@ function run(cmd, args, extraEnv = {}) {
 }
 
 const workDir = mkdtempSync(join(tmpdir(), 'rf01-iso-'));
+if (!win) chmodSync(workDir, 0o755);
 const pgName = 'rf01-fullstack-pg';
 const mqName = 'rf01-fullstack-mq';
 const pgPort = Number(process.env.RF01_PG_PORT) || (await freePort());

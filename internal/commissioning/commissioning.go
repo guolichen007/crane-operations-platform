@@ -113,7 +113,22 @@ func FreezeAllRealAfterRestore(ctx context.Context, db *sql.DB, actor, reason, r
 		return 0, err
 	}
 	frozen, _ := res.RowsAffected()
-	if _, err := tx.ExecContext(ctx, `UPDATE runtime_capability_activation SET state='PAUSED', row_version=row_version+1, updated_at=$1 WHERE state='ACTIVE'`, now.UTC()); err != nil {
+	capRes, err := tx.ExecContext(ctx, `UPDATE runtime_capability_activation SET state='PAUSED', row_version=row_version+1, updated_at=$1 WHERE state='ACTIVE'`, now.UTC())
+	if err != nil {
+		return 0, err
+	}
+	frozenCaps, _ := capRes.RowsAffected()
+	if err := auditlog.Write(ctx, tx, auditlog.Event{
+		Actor:     strings.TrimSpace(actor),
+		Action:    "real_post_restore_freeze",
+		Result:    fmt.Sprintf("frozen_runtimes:%d", frozen),
+		RequestID: strings.TrimSpace(requestID),
+		Change: map[string]any{
+			"reason":             strings.TrimSpace(reason),
+			"frozenRuntimes":     frozen,
+			"frozenCapabilities": frozenCaps,
+		},
+	}); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(); err != nil {

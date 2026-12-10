@@ -109,11 +109,15 @@ services:
       FLEET_FILE: /inventory/fleet.json
       MQTT_URL: tls://mosquitto:8883
       CERT_DIR: /certs
+      # R-F04 R07: Out-of-band external revocation manifest (enabled by default, fail-closed) and optional post-restore freeze sentinel.
+      CRANE_EXTERNAL_REVOCATION_FILE: ${CRANE_EXTERNAL_REVOCATION_FILE:-/recovery/external-revocations.json}
+      CRANE_RESTORE_FREEZE_FILE: ${CRANE_RESTORE_FREEZE_FILE:-}
     secrets: [app_db_password, oidc_client_secret, session_server_secret, account_service_secret]
     volumes:
       - ${CRANE_INVENTORY_FILE:?explicit private Inventory required}:/inventory/inventory.json:ro
       - ${CRANE_FLEET_FILE:?explicit provisioned Fleet required}:/inventory/fleet.json:ro
       - ${CRANE_MQTT_DIR:?provisioned private MQTT directory required}/cloud:/certs:ro
+      - ${CRANE_RECOVERY_DIR:-${CRANE_MQTT_DIR}/recovery}:/recovery:ro
     expose: [8081]
     networks: [backend, frontend]
     read_only: true

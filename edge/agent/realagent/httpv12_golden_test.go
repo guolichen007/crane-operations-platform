@@ -46,6 +46,9 @@ func goldenOrigConfig(baseURL string) Config {
 			{SignalCode: "position.z", SourceField: "position.z", ValueKind: "NUMBER", ExpectedUnit: "m"},
 			{SignalCode: "load", SourceField: "load", ValueKind: "NUMBER", ExpectedUnit: "t"},
 			{SignalCode: "mode", SourceField: "mode", ValueKind: "ENUM"},
+			{SignalCode: "machine.state", SourceField: "machine.state", ValueKind: "ENUM"},
+			{SignalCode: "online", SourceField: "online", ValueKind: "BOOL"},
+			{SignalCode: "wind.speed", SourceField: "wind.speed", ValueKind: "NUMBER", ExpectedUnit: "m/s"},
 		},
 		Meters: []MeterMapping{
 			{MeterCode: "P001.cycles", PointCode: "P001", Metric: "cycles", ExpectedUnit: "count"},
@@ -109,6 +112,7 @@ func TestOriginalV12GoldenFixturesAndStrictRejectionR01(t *testing.T) {
 		q   string
 		num *float64
 		en  *string
+		b   *bool
 		u   *string
 	}{}
 	for _, o := range snap.Observations {
@@ -116,19 +120,29 @@ func TestOriginalV12GoldenFixturesAndStrictRejectionR01(t *testing.T) {
 			q   string
 			num *float64
 			en  *string
+			b   *bool
 			u   *string
-		}{o.Quality, o.NumberValue, o.EnumValue, o.Unit}
+		}{o.Quality, o.NumberValue, o.EnumValue, o.BoolValue, o.Unit}
 	}
 	if byCode["position.x"].q != "GOOD" || byCode["position.x"].num == nil || *byCode["position.x"].num != 18.45 || byCode["position.x"].u == nil || *byCode["position.x"].u != "m" {
 		t.Fatalf("position.x mismatch: %+v", byCode["position.x"])
 	}
-	// null -> MISSING (never 0!)
+	// null nested {value:null, quality:MISSING} -> MISSING (never 0!)
 	if byCode["position.y"].q != "MISSING" || byCode["position.y"].num != nil {
 		t.Fatalf("null position.y must be MISSING with nil value, got %+v", byCode["position.y"])
 	}
-	// absent -> MISSING (never 0!)
-	if byCode["position.z"].q != "MISSING" || byCode["position.z"].num != nil {
-		t.Fatalf("absent position.z must be MISSING with nil value, got %+v", byCode["position.z"])
+	if byCode["position.z"].q != "GOOD" || byCode["position.z"].num == nil || *byCode["position.z"].num != 6.20 {
+		t.Fatalf("position.z mismatch: %+v", byCode["position.z"])
+	}
+	if byCode["machine.state"].q != "GOOD" || byCode["machine.state"].en == nil || *byCode["machine.state"].en != "RUNNING" {
+		t.Fatalf("machine.state mismatch: %+v", byCode["machine.state"])
+	}
+	if byCode["online"].q != "GOOD" || byCode["online"].b == nil || !*byCode["online"].b {
+		t.Fatalf("online mismatch: %+v", byCode["online"])
+	}
+	// absent key (wind.speed not in 7-key Word snapshot) -> MISSING (never 0!)
+	if byCode["wind.speed"].q != "MISSING" || byCode["wind.speed"].num != nil {
+		t.Fatalf("absent wind.speed must be MISSING with nil value, got %+v", byCode["wind.speed"])
 	}
 	if byCode["mode"].q != "GOOD" || byCode["mode"].en == nil || *byCode["mode"].en != "AUTO" {
 		t.Fatalf("mode mismatch: %+v", byCode["mode"])
@@ -149,19 +163,20 @@ func TestOriginalV12GoldenFixturesAndStrictRejectionR01(t *testing.T) {
 		t.Fatalf("null meter value must be MISSING, got %+v", meters.Samples[1])
 	}
 
-	// 3. L03 Events golden verification: kind=EVENT MUST NOT be coerced into CLEARED!
+	// 3. L03 Events golden verification: exact original Word schema (only ALARM & EVENT);
+	//    kind=EVENT MUST be preserved as INFORMATION (never silently dropped, NEVER coerced into CLEARED!).
 	evs, err := adapter.ReadEvents(context.Background(), "")
 	if err != nil {
 		t.Fatalf("ReadEvents original V1.2 failed: %v", err)
 	}
-	if evs.NextCursor != "cur-003" || len(evs.Events) != 2 {
-		t.Fatalf("expected 2 alarm events (EVENT skipped, ALARM + CLEARED kept), got %+v", evs)
+	if evs.NextCursor != "cur-002" || len(evs.Events) != 2 {
+		t.Fatalf("expected 2 events (ALARM->OCCURRED and EVENT->INFORMATION), got %+v", evs)
 	}
 	if evs.Events[0].EventType != "OCCURRED" || evs.Events[0].FactId != "ev-001" {
 		t.Fatalf("unexpected event[0]: %+v", evs.Events[0])
 	}
-	if evs.Events[1].EventType != "CLEARED" || evs.Events[1].FactId != "ev-003" {
-		t.Fatalf("unexpected event[1]: %+v", evs.Events[1])
+	if evs.Events[1].EventType != "INFORMATION" || evs.Events[1].FactId != "ev-002" {
+		t.Fatalf("kind=EVENT must map to INFORMATION (never CLEARED, never dropped), got %+v", evs.Events[1])
 	}
 }
 

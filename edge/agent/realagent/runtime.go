@@ -18,6 +18,7 @@ import (
 	contractv2 "github.com/guolichen007/crane-operations-platform/contracts/go/v2"
 	"github.com/guolichen007/crane-operations-platform/edge/agent/internal/boot"
 	"github.com/guolichen007/crane-operations-platform/internal/platform"
+	"github.com/guolichen007/crane-operations-platform/internal/platform/filelock"
 )
 
 // OutboxItem represents an immutable reliable V2 wire message persisted before publish.
@@ -270,17 +271,18 @@ type Agent struct {
 	logger    *slog.Logger
 	nowFn     func() time.Time
 
-	bootID           boot.Identity
-	seq              atomic.Int64
-	connSeqMu        sync.Mutex
-	connEpoch        int64
-	connBaseSeq      int64
-	connOffset       int64
-	snapshotCnt      atomic.Int64
-	birthFails       atomic.Int64
-	cursorGapCnt     atomic.Int64
-	oversizedDropCnt atomic.Int64
-	outboxFull       atomic.Bool
+	bootID               boot.Identity
+	seq                  atomic.Int64
+	connSeqMu            sync.Mutex
+	connEpoch            int64
+	connBaseSeq          int64
+	connOffset           int64
+	snapshotCnt          atomic.Int64
+	birthFails           atomic.Int64
+	cursorGapCnt         atomic.Int64
+	alarmStateReconciles atomic.Int64
+	oversizedDropCnt     atomic.Int64
+	outboxFull           atomic.Bool
 }
 
 func NewAgent(cfg Config, adapter SourceAdapter, transport Transport, reliable ReliableStore, logger *slog.Logger) (*Agent, error) {
@@ -326,6 +328,7 @@ func (a *Agent) Latest() *LatestStore                       { return a.latest }
 func (a *Agent) SnapshotCount() int64                       { return a.snapshotCnt.Load() }
 func (a *Agent) BirthFailures() int64                       { return a.birthFails.Load() }
 func (a *Agent) CursorGaps() int64                          { return a.cursorGapCnt.Load() }
+func (a *Agent) AlarmStateReconciles() int64                { return a.alarmStateReconciles.Load() }
 func (a *Agent) OversizedDrops() int64                      { return a.oversizedDropCnt.Load() }
 func (a *Agent) BootIdentity() boot.Identity                { return a.bootID }
 func (a *Agent) ConnectionState() (int64, bool, bool, bool) { return a.conn.Status() }
@@ -504,26 +507,27 @@ func (a *Agent) runReliableCollector(ctx context.Context) {
 		if err != nil {
 			return
 		}
-		// R09: Actually split samples into batches so at most 1 sample per meterCode appears in a batch
-		// and each serialized V2 envelope stays within 24 KiB (and CheckPacketSize).
+		// R-F04 P1-08: Always group by meterCode with uniform per-meter streamKey ("meter:<ns>:<meterCode>")
+		// and detect sourceEpoch transitions per meter stream so ordering never splits across streams.
 		const maxBatchBytes = 24 * 1024
-		flushBatch := func(batch []contractv2.MeterSampleV2) {
+		flushMeterBatch := func(meterCode string, batch []contractv2.MeterSampleV2) {
 			if len(batch) == 0 {
 				return
+			}
+			streamKey := "meter:" + res.SourceNamespace + ":" + meterCode
+			if savedEpoch, _, err := a.reliable.GetCursor(ctx, streamKey); err == nil && savedEpoch != "" && res.SourceEpoch != "" && savedEpoch != res.SourceEpoch {
+				a.cursorGapCnt.Add(1)
+				a.logger.Warn("meter sourceEpoch changed; gap recorded", "event", "meter_source_epoch_changed", "meterCode", meterCode, "oldEpoch", savedEpoch, "newEpoch", res.SourceEpoch)
 			}
 			env, raw, err := a.nextEnvelope("METER", contractv2.MeterBatchPayload{
 				SourceNamespace: res.SourceNamespace,
 				SourceEpoch:     res.SourceEpoch,
 				Samples:         batch,
 			})
-			if err != nil || contractv2.CheckPacketSize(topic, raw) != nil {
+			if err != nil || len(raw) > maxBatchBytes || contractv2.CheckPacketSize(topic, raw) != nil {
 				a.oversizedDropCnt.Add(1)
-				a.logger.Warn("meter batch exceeds V2 packet budget; gap recorded", "event", "meter_batch_oversized", "samples", len(batch), "bytes", len(raw))
+				a.logger.Warn("meter batch exceeds V2 packet budget; gap recorded", "event", "meter_batch_oversized", "meterCode", meterCode, "samples", len(batch), "bytes", len(raw))
 				return
-			}
-			streamKey := "meter:" + res.SourceNamespace
-			if len(batch) == 1 {
-				streamKey = "meter:" + res.SourceNamespace + ":" + batch[0].MeterCode
 			}
 			item := OutboxItem{
 				StreamKey: streamKey,
@@ -534,33 +538,17 @@ func (a *Agent) runReliableCollector(ctx context.Context) {
 				CreatedAt: a.nowFn().UTC(),
 				State:     "PENDING",
 			}
-			if err := a.reliable.CommitFactsAndCursor(ctx, item.StreamKey, res.SourceEpoch, "", "", []OutboxItem{item}); err != nil {
+			if err := a.reliable.CommitFactsAndCursor(ctx, streamKey, res.SourceEpoch, "", "", []OutboxItem{item}); err != nil {
 				a.outboxFull.Store(true)
 				a.logger.Warn("reliable meter commit paused", "event", "reliable_commit_error", "err", err.Error())
 			}
 		}
 
-		curBatch := make([]contractv2.MeterSampleV2, 0, len(res.Samples))
-		seenCode := map[string]bool{}
+		// Preserve input order while emitting at most 1 sample per (meter_id, boot_id, sequence) envelope
+		// so each meter stream stays strictly FIFO and never triggers intra-batch sequence collisions.
 		for _, s := range res.Samples {
-			if seenCode[s.MeterCode] {
-				flushBatch(curBatch)
-				curBatch = curBatch[:0]
-				seenCode = map[string]bool{}
-			}
-			candidate := append(curBatch, s)
-			if len(candidate) > 1 {
-				if probe, err := json.Marshal(candidate); err == nil && len(probe) > maxBatchBytes-1024 {
-					flushBatch(curBatch)
-					curBatch = []contractv2.MeterSampleV2{s}
-					seenCode = map[string]bool{s.MeterCode: true}
-					continue
-				}
-			}
-			curBatch = candidate
-			seenCode[s.MeterCode] = true
+			flushMeterBatch(s.MeterCode, []contractv2.MeterSampleV2{s})
 		}
-		flushBatch(curBatch)
 	}
 
 	collectEvents := func() {
@@ -575,7 +563,55 @@ func (a *Agent) runReliableCollector(ctx context.Context) {
 		res, err := a.adapter.ReadEvents(ctx, cursor)
 		if errors.Is(err, ErrCursorExpired) {
 			a.cursorGapCnt.Add(1)
-			a.logger.Warn("event source cursor expired (410); gap reported without skipping silently", "event", "cursor_gap", "cursor", cursor)
+			a.logger.Warn("event source cursor expired (410); initiating ALARM_STATE reconciliation recovery", "event", "cursor_gap", "cursor", cursor)
+			// R-F04 P0-03: Recover via complete active-alarm snapshot + atomic (ALARM_STATE + new cursor) commit.
+			// Never silently clear cursor if source does not provide a complete active state snapshot!
+			reader, ok := a.adapter.(AlarmStateSnapshotReader)
+			if !ok {
+				a.logger.Warn("adapter does not support active alarm state reconciliation; holding cursor fail-closed", "event", "cursor_gap_manual_required", "cursor", cursor)
+				return
+			}
+			snapRes, sErr := reader.ReadAlarmState(ctx)
+			if sErr != nil || !snapRes.Complete || snapRes.ThroughCursor == "" {
+				a.logger.Warn("alarm state snapshot unavailable or incomplete; holding cursor fail-closed", "event", "cursor_gap_reconcile_incomplete", "complete", snapRes.Complete, "throughCursor", snapRes.ThroughCursor)
+				return
+			}
+			stateTopic, tErr := contractv2.Topic(*a.cfg.TenantID, *a.cfg.ProjectID, *a.cfg.RuntimeDeviceID, "alarm/state")
+			if tErr != nil {
+				return
+			}
+			throughCopy := snapRes.ThroughCursor
+			env, raw, eErr := a.nextEnvelope("ALARM_STATE", contractv2.AlarmStatePayload{
+				SourceNamespace:  snapRes.SourceNamespace,
+				SourceEpoch:      snapRes.SourceEpoch,
+				Scope:            snapRes.Scope,
+				SnapshotId:       snapRes.SnapshotID,
+				Complete:         snapRes.Complete,
+				AsOf:             snapRes.AsOf.UTC(),
+				ThroughCursor:    &throughCopy,
+				ActiveConditions: snapRes.ActiveConditions,
+			})
+			if eErr != nil || contractv2.CheckPacketSize(stateTopic, raw) != nil {
+				a.oversizedDropCnt.Add(1)
+				a.logger.Warn("ALARM_STATE snapshot exceeds V2 packet budget; holding cursor fail-closed", "event", "alarm_state_oversized")
+				return
+			}
+			reconcileItem := OutboxItem{
+				StreamKey: streamKey,
+				MessageID: env.MessageId,
+				Topic:     stateTopic,
+				Payload:   raw,
+				Digest:    contractv2.PayloadDigest(raw),
+				CreatedAt: a.nowFn().UTC(),
+				State:     "PENDING",
+			}
+			if cErr := a.reliable.CommitFactsAndCursor(ctx, streamKey, snapRes.SourceEpoch, cursor, snapRes.ThroughCursor, []OutboxItem{reconcileItem}); cErr != nil {
+				a.outboxFull.Store(true)
+				a.logger.Warn("ALARM_STATE recovery commit paused", "event", "cursor_gap_reconcile_commit_error", "err", cErr.Error())
+				return
+			}
+			a.alarmStateReconciles.Add(1)
+			a.logger.Info("event cursor recovered via complete ALARM_STATE snapshot", "event", "cursor_gap_recovered", "oldCursor", cursor, "newCursor", snapRes.ThroughCursor, "activeCount", len(snapRes.ActiveConditions))
 			return
 		}
 		if err != nil {
@@ -798,10 +834,11 @@ func (a *Agent) runPublisher(ctx context.Context) {
 }
 
 func acquireExclusiveLock(lockPath string) (func(), error) {
-	if err := acquireStorePIDLock(lockPath); err != nil {
+	fl, err := filelock.TryLock(lockPath)
+	if err != nil {
 		return nil, fmt.Errorf("dataDir is already locked by another real-agent instance (%s): %w", lockPath, err)
 	}
 	return func() {
-		_ = os.Remove(lockPath)
+		_ = fl.Unlock()
 	}, nil
 }

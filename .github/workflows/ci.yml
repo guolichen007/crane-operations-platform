@@ -118,6 +118,19 @@ jobs:
           name: r7-sim-e2e-evidence-${{ github.sha }}
           if-no-files-found: ignore
           path: test-results-r7/**
+  rf01-real-stack:
+    # R-F04 P1-12: Dedicated isolated real-stack verification for compiled REAL V2 binaries
+    # (real-agent + commissioning CLI), production app.startRuntime, Mosquitto 2.0.23, and PG 17.8.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417
+        with: { go-version: '1.27.4', cache: true }
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with: { node-version: '24.19.0', cache: npm }
+      - name: 首台REAL真实二进制+Mosquitto 2.0.23+PostgreSQL 17.8隔离集成验收
+        run: node tests/integration/rf01/run.mjs
   security:
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -207,7 +220,7 @@ jobs:
     # local candidate build). Feature/fix branch pushes keep their security,
     # build, integration and E2E verification jobs but must never release.
     if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
-    needs: [repository-contract, backend, edge, r2-db-test, frontend, integration, security, a1-security, b4-business-acceptance]
+    needs: [repository-contract, backend, edge, r2-db-test, frontend, integration, rf01-real-stack, security, a1-security, b4-business-acceptance]
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:

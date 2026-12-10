@@ -50,11 +50,30 @@ type EventReadResult struct {
 	HasMore         bool
 }
 
+// AlarmStateReadResult carries a full active-alarm reconciliation snapshot used to safely recover
+// from an expired event cursor (HTTP 410 Gone) without silently skipping events (R-F04 P0-03).
+type AlarmStateReadResult struct {
+	SourceNamespace  string
+	SourceEpoch      string
+	Scope            string
+	SnapshotID       string
+	Complete         bool
+	AsOf             time.Time
+	ThroughCursor    string
+	ActiveConditions []contractv2.ActiveCondition
+}
+
 // SourceAdapter defines the read-only southbound acquisition boundary.
 type SourceAdapter interface {
 	ReadSnapshot(ctx context.Context) (ObservationBatch, error)
 	ReadMeters(ctx context.Context) (MeterReadResult, error)
 	ReadEvents(ctx context.Context, cursor string) (EventReadResult, error)
+}
+
+// AlarmStateSnapshotReader is an optional read-only extension implemented by adapters that support
+// full active-alarm state reconciliation (`GET /api/crane/v1/devices/{assetDeviceId}/alarms/active`).
+type AlarmStateSnapshotReader interface {
+	ReadAlarmState(ctx context.Context) (AlarmStateReadResult, error)
 }
 
 // HTTPV12Adapter reads strictly via HTTP GET from the three V1.2 endpoints:
@@ -769,6 +788,10 @@ func (a *HTTPV12Adapter) readExtMeters(ctx context.Context, endpoint string) (Me
 			obsAt = nil
 		}
 		q := normalizeQuality(item.Quality)
+		// R-F04 P1-08: Mirror SNAPSHOT future-skew protection on extended meters.
+		if obsAt != nil && obsAt.After(now.Add(a.cfg.FutureSkewTolerance())) && q == "GOOD" {
+			q = "UNCERTAIN"
+		}
 		val := item.Value
 		if q == "MISSING" || val == nil {
 			q = "MISSING"
@@ -813,6 +836,87 @@ func (a *HTTPV12Adapter) ReadEvents(ctx context.Context, cursor string) (EventRe
 	return a.readExtEvents(ctx, endpoint)
 }
 
+type v12ExtAlarmStateResponse struct {
+	SchemaVersion    any                          `json:"schemaVersion"`
+	AssetDeviceID    string                       `json:"assetDeviceId"`
+	DeviceID         string                       `json:"deviceId"`
+	SourceEpoch      string                       `json:"sourceEpoch"`
+	Scope            string                       `json:"scope"`
+	SnapshotID       string                       `json:"snapshotId"`
+	Complete         bool                         `json:"complete"`
+	AsOf             *string                      `json:"asOf"`
+	ThroughCursor    *string                      `json:"throughCursor"`
+	ActiveConditions []contractv2.ActiveCondition `json:"activeConditions"`
+}
+
+// ReadAlarmState fetches the complete active-alarm state snapshot for safe HTTP 410 cursor recovery (R-F04 P0-03).
+func (a *HTTPV12Adapter) ReadAlarmState(ctx context.Context) (AlarmStateReadResult, error) {
+	if a.cfg.AdapterKind == "http_v1_2" {
+		return AlarmStateReadResult{}, errors.New("original http_v1_2 does not support active alarm state reconciliation")
+	}
+	endpoint := fmt.Sprintf("%s/api/crane/v1/devices/%s/alarms/active",
+		a.baseTrim, url.PathEscape(*a.cfg.AssetDeviceID))
+	var resp v12ExtAlarmStateResponse
+	if _, err := a.getJSON(ctx, endpoint, &resp); err != nil {
+		return AlarmStateReadResult{}, err
+	}
+	if resp.SchemaVersion != nil {
+		if err := validateSchemaVersion(resp.SchemaVersion, "1.2-ext", "2", "1.2"); err != nil {
+			return AlarmStateReadResult{}, err
+		}
+	}
+	gotID := resp.AssetDeviceID
+	if gotID == "" {
+		gotID = resp.DeviceID
+	}
+	if err := validateAssetID(gotID, *a.cfg.AssetDeviceID); err != nil {
+		return AlarmStateReadResult{}, err
+	}
+	epoch := strings.TrimSpace(resp.SourceEpoch)
+	if epoch == "" {
+		epoch = "default"
+	}
+	scope := strings.TrimSpace(resp.Scope)
+	if scope == "" {
+		scope = "default"
+	}
+	asOf := a.nowFn().UTC()
+	if resp.AsOf != nil && strings.TrimSpace(*resp.AsOf) != "" {
+		parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(*resp.AsOf))
+		if err != nil {
+			return AlarmStateReadResult{}, fmt.Errorf("%w: invalid alarm state asOf", ErrSourceRead)
+		}
+		asOf = parsed.UTC()
+	}
+	throughCur := ""
+	if resp.ThroughCursor != nil {
+		throughCur = strings.TrimSpace(*resp.ThroughCursor)
+	}
+	active := resp.ActiveConditions
+	if active == nil {
+		active = []contractv2.ActiveCondition{}
+	}
+	for i := range active {
+		if active[i].TimeBasis == "" {
+			active[i].TimeBasis = "UNKNOWN"
+		}
+	}
+	snapID := strings.TrimSpace(resp.SnapshotID)
+	if snapID == "" {
+		snapID = fmt.Sprintf("snap-%s-%d", epoch, asOf.UnixNano())
+	}
+	return AlarmStateReadResult{
+		SourceNamespace:  *a.cfg.SourceNamespace,
+		SourceEpoch:      epoch,
+		Scope:            scope,
+		SnapshotID:       snapID,
+		Complete:         resp.Complete,
+		AsOf:             asOf,
+		ThroughCursor:    throughCur,
+		ActiveConditions: active,
+	}, nil
+}
+
 func (a *HTTPV12Adapter) readOrigEvents(ctx context.Context, endpoint string) (EventReadResult, error) {
 	var resp v12OrigEventsResponse
 	if _, err := a.getJSON(ctx, endpoint, &resp); err != nil {
@@ -833,11 +937,10 @@ func (a *HTTPV12Adapter) readOrigEvents(ctx context.Context, endpoint string) (E
 		switch kind {
 		case "ALARM", "FAULT", "OCCURRED":
 			evType = "OCCURRED"
-		case "CLEARED", "RECOVERED":
-			evType = "CLEARED"
 		case "EVENT":
-			// Non-alarm event: skip from alarm-instance clearing/opening so it never falsely clears a fault.
-			continue
+			// R-F04 P1-10: Original V1.2 Word spec uses kind="EVENT" for recoveries and other general events.
+			// Preserve as INFORMATION (never silently drop, and NEVER coerce into alarm CLEARED!).
+			evType = "INFORMATION"
 		default:
 			continue
 		}

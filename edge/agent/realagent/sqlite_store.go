@@ -13,6 +13,7 @@ import (
 	"time"
 
 	contractv2 "github.com/guolichen007/crane-operations-platform/contracts/go/v2"
+	"github.com/guolichen007/crane-operations-platform/internal/platform/filelock"
 	_ "modernc.org/sqlite"
 )
 
@@ -24,6 +25,10 @@ const (
 	defaultStoredRetentionCount = 512
 	defaultGCIntervalAcks       = 128
 )
+
+// ErrUnmigratedFileStore is returned when opening SQLiteReliableStore in a directory that contains
+// an existing FileReliableStore (`reliable_store.json`) without a migrated `reliable_store.db`.
+var ErrUnmigratedFileStore = errors.New("unmigrated FileReliableStore detected; run `real-agent migrate-store` before switching to sqlite")
 
 // SQLiteDiagnostics reports verified runtime SQLite engine and PRAGMA state (R08).
 type SQLiteDiagnostics struct {
@@ -38,19 +43,33 @@ type SQLiteDiagnostics struct {
 	SHMBytes       int64  `json:"shmBytes"`
 }
 
+// MigrationReport records the exact audited reconciliation output of FileReliableStore -> SQLiteReliableStore.
+type MigrationReport struct {
+	SourceFileDir    string `json:"sourceFileDir"`
+	TargetSQLiteDir  string `json:"targetSqliteDir"`
+	MigratedItems    int    `json:"migratedItems"`
+	PendingItems     int    `json:"pendingItems"`
+	StoredItems      int    `json:"storedItems"`
+	QuarantinedItems int    `json:"quarantinedItems"`
+	CursorsMigrated  int    `json:"cursorsMigrated"`
+	SQLiteVersion    string `json:"sqliteVersion"`
+	IntegrityCheck   string `json:"integrityCheck"`
+}
+
 // SQLiteReliableStore implements ReliableStore backed by pure-Go modernc.org/sqlite (CGO_ENABLED=0).
 // Enforces:
 //   - verified SQLite engine >= 3.51.3 (official WAL-reset fix);
 //   - single writer (MaxOpenConns=1), WAL + synchronous=FULL, integrity_check on open (fail-closed);
-//   - cross-process lock file with stale-PID recovery (never steals lock from a live process);
-//   - total disk budget covering DB + WAL + SHM + quarantine;
+//   - OS-native exclusive file lock (Unix flock / Windows LockFileEx; zero PID TOCTOU race);
+//   - O(streams) head-of-line scheduling via maintained `stream_heads` table (no full PENDING scans);
+//   - total disk budget covering DB + WAL + SHM with hard pre-check & post-commit enforcement;
 //   - atomic fact + cursor CAS, deep payload copy, per-stream single-in-flight fairness,
 //     controlled ACKed GC (PENDING never deleted), and immutable REJECTED quarantine.
 type SQLiteReliableStore struct {
 	mu            sync.Mutex
 	dir           string
 	dbPath        string
-	lockPath      string
+	lock          *filelock.Lock
 	maxBytes      int64
 	db            *sql.DB
 	diag          SQLiteDiagnostics
@@ -93,66 +112,34 @@ func sqliteVersionAtLeast(v string, minMaj, minMin, minPat int) bool {
 	return pat >= minPat
 }
 
-// acquireStorePIDLock acquires an exclusive lock file storing the owner PID.
-// If an existing lock belongs to a dead process (e.g. after SIGKILL), cleans it safely;
-// if the lock belongs to a live process (including the current process), refuses open!
-func acquireStorePIDLock(lockPath string) error {
-	pidContent := fmt.Sprintf("%d\n", os.Getpid())
-	tryCreate := func() error {
-		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err != nil {
-			return err
-		}
-		_, werr := f.WriteString(pidContent)
-		cerr := f.Close()
-		if werr != nil {
-			return werr
-		}
-		return cerr
-	}
-	err := tryCreate()
-	if err == nil {
-		return nil
-	}
-	if !os.IsExist(err) {
-		return err
-	}
-	// Check whether lock owner PID is still alive.
-	raw, rerr := os.ReadFile(lockPath)
-	if rerr != nil {
-		return fmt.Errorf("store directory already locked: %w", err)
-	}
-	ownerPID, perr := strconv.Atoi(strings.TrimSpace(string(raw)))
-	if perr != nil || ownerPID <= 0 || ownerPID == os.Getpid() || processAlive(ownerPID) {
-		return fmt.Errorf("store directory already locked by active process (pid=%d): %w", ownerPID, err)
-	}
-	// Owner PID is demonstrably dead (e.g. SIGKILL crash recovery): remove stale lock and re-acquire atomically.
-	_ = os.Remove(lockPath)
-	if err2 := tryCreate(); err2 != nil {
-		return fmt.Errorf("store directory lock contention during recovery: %w", err2)
-	}
-	return nil
-}
-
 func OpenSQLiteReliableStore(dir string, maxBytes int64) (*SQLiteReliableStore, error) {
-	if maxBytes < 1024*1024 {
-		maxBytes = 1024 * 1024
+	if maxBytes < 64*1024 {
+		return nil, errors.New("disk budget too small (minimum 64 KiB)")
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	lockPath := filepath.Join(dir, "store.lock")
-	if err := acquireStorePIDLock(lockPath); err != nil {
-		return nil, err
+	// R-F04 P1-09: Refuse silent fallback when an unmigrated FileReliableStore exists in the same directory!
+	dbPath := filepath.Join(dir, "reliable_store.db")
+	legacyJSONPath := filepath.Join(dir, "reliable_store.json")
+	if _, jErr := os.Stat(legacyJSONPath); jErr == nil {
+		if _, dErr := os.Stat(dbPath); os.IsNotExist(dErr) {
+			return nil, fmt.Errorf("%w (%s)", ErrUnmigratedFileStore, legacyJSONPath)
+		}
 	}
-	cleanupLock := true
+
+	lockPath := filepath.Join(dir, "store.lock")
+	fl, err := filelock.TryLock(lockPath)
+	if err != nil {
+		return nil, fmt.Errorf("reliable store directory locked by another instance (%s): %w", lockPath, err)
+	}
+	releaseLock := true
 	defer func() {
-		if cleanupLock {
-			_ = os.Remove(lockPath)
+		if releaseLock {
+			_ = fl.Unlock()
 		}
 	}()
 
-	dbPath := filepath.Join(dir, "reliable_store.db")
 	// Check for obvious raw corruption before opening if DB exists and has non-SQLite header.
 	if info, err := os.Stat(dbPath); err == nil && info.Size() > 0 {
 		hdr := make([]byte, 16)
@@ -174,8 +161,6 @@ func OpenSQLiteReliableStore(dir string, maxBytes int64) (*SQLiteReliableStore, 
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	db.SetConnMaxLifetime(0)
-
 	closeOnErr := true
 	defer func() {
 		if closeOnErr {
@@ -249,6 +234,13 @@ CREATE TABLE IF NOT EXISTS outbox_items (
 );
 CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox_items(state, retry_at, stream_key, id);
 CREATE INDEX IF NOT EXISTS idx_outbox_stream_state ON outbox_items(stream_key, state, id);
+CREATE INDEX IF NOT EXISTS idx_outbox_state_id ON outbox_items(state, id);
+CREATE TABLE IF NOT EXISTS stream_heads (
+	stream_key TEXT PRIMARY KEY,
+	head_id INTEGER NOT NULL,
+	retry_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_stream_heads_retry ON stream_heads(retry_at, head_id);
 CREATE TABLE IF NOT EXISTS rejected_quarantine (
 	message_id TEXT PRIMARY KEY,
 	stream_key TEXT NOT NULL,
@@ -263,10 +255,15 @@ CREATE TABLE IF NOT EXISTS rejected_quarantine (
 		return nil, fmt.Errorf("%w: init schema: %v", ErrStoreCorrupted, err)
 	}
 
+	// Reconcile stream_heads once on startup (covers upgrade from pre-stream_heads DB or crash recovery).
+	if err := rebuildStreamHeads(ctx, db); err != nil {
+		return nil, fmt.Errorf("%w: rebuild stream_heads: %v", ErrStoreCorrupted, err)
+	}
+
 	s := &SQLiteReliableStore{
 		dir:           dir,
 		dbPath:        dbPath,
-		lockPath:      lockPath,
+		lock:          fl,
 		maxBytes:      maxBytes,
 		db:            db,
 		diag:          diag,
@@ -274,8 +271,32 @@ CREATE TABLE IF NOT EXISTS rejected_quarantine (
 	}
 	s.refreshDiskStatsLocked()
 	closeOnErr = false
-	cleanupLock = false
+	releaseLock = false
 	return s, nil
+}
+
+func rebuildStreamHeads(ctx context.Context, db *sql.DB) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM stream_heads`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO stream_heads(stream_key, head_id, retry_at)
+SELECT o.stream_key, o.id, o.retry_at
+FROM outbox_items o
+JOIN (
+	SELECT stream_key, MIN(id) AS min_id
+	FROM outbox_items
+	WHERE state = 'PENDING'
+	GROUP BY stream_key
+) h ON o.id = h.min_id`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *SQLiteReliableStore) Diagnostics() SQLiteDiagnostics {
@@ -283,6 +304,35 @@ func (s *SQLiteReliableStore) Diagnostics() SQLiteDiagnostics {
 	defer s.mu.Unlock()
 	s.refreshDiskStatsLocked()
 	return s.diag
+}
+
+func (s *SQLiteReliableStore) ExplainNextPendingPlan(ctx context.Context) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return "", errors.New("sqlite reliable store closed")
+	}
+	rows, err := s.db.QueryContext(ctx, `EXPLAIN QUERY PLAN
+SELECT o.id, o.stream_key, o.message_id, o.topic, o.payload, o.digest, o.created_at, o.attempts, o.retry_at, o.state, o.result_code
+FROM stream_heads sh
+JOIN outbox_items o ON o.id = sh.head_id
+WHERE sh.retry_at <= ? AND o.state = 'PENDING'
+ORDER BY sh.head_id ASC
+LIMIT 16`, time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var lines []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			return "", err
+		}
+		lines = append(lines, detail)
+	}
+	return strings.Join(lines, " | "), rows.Err()
 }
 
 func (s *SQLiteReliableStore) refreshDiskStatsLocked() {
@@ -305,18 +355,20 @@ func (s *SQLiteReliableStore) CommitFactsAndCursor(ctx context.Context, streamKe
 		return errors.New("sqlite reliable store closed")
 	}
 
-	// Enforce total disk budget covering DB + WAL + SHM + incoming payload bytes before mutating.
+	// Conservative pre-commit disk budget check accounting for SQLite B-tree + WAL page overhead.
 	var addBytes int64
 	for _, it := range items {
-		addBytes += int64(len(it.Payload)) + 256
+		// Each inserted row touches DB page + WAL frame; estimate 1.35x payload + 1024B metadata overhead.
+		pLen := int64(len(it.Payload))
+		addBytes += pLen + pLen/3 + 1024
 	}
 	s.refreshDiskStatsLocked()
 	if s.diag.TotalDiskBytes+addBytes > s.maxBytes {
-		// Try reclaiming bounded ACKed receipts + WAL checkpoint before refusing.
+		// Reclaim ACKed STORED receipts + checkpoint WAL before refusing new facts.
 		_ = s.gcStoredLocked(ctx, true)
 		s.refreshDiskStatsLocked()
 		if s.diag.TotalDiskBytes+addBytes > s.maxBytes {
-			return fmt.Errorf("%w: total=%d add=%d budget=%d", ErrDiskBudgetFull, s.diag.TotalDiskBytes, addBytes, s.maxBytes)
+			return fmt.Errorf("%w: total=%d estAdd=%d budget=%d", ErrDiskBudgetFull, s.diag.TotalDiskBytes, addBytes, s.maxBytes)
 		}
 	}
 
@@ -334,11 +386,9 @@ func (s *SQLiteReliableStore) CommitFactsAndCursor(ctx context.Context, streamKe
 			return err
 		}
 		if err == nil {
-			// If same epoch, expectedCursor must match curVal exactly.
 			if curEpoch == sourceEpoch && curVal != expectedCursor {
 				return fmt.Errorf("%w: stream %s expected %q got %q", ErrCursorMismatch, streamKey, expectedCursor, curVal)
 			}
-			// If epoch changed, caller must explicitly pass curVal (current stored cursor) to acknowledge the transition.
 			if curEpoch != sourceEpoch && curVal != expectedCursor {
 				return fmt.Errorf("%w: epoch/cursor for %s oldEpoch=%q newEpoch=%q expected=%q actual=%q", ErrCursorMismatch, streamKey, curEpoch, sourceEpoch, expectedCursor, curVal)
 			}
@@ -352,7 +402,6 @@ func (s *SQLiteReliableStore) CommitFactsAndCursor(ctx context.Context, streamKe
 		if it.MessageID == "" || it.Topic == "" || len(it.Payload) == 0 {
 			return errors.New("invalid outbox item")
 		}
-		// Deep-copy payload bytes & compute/verify digest.
 		payloadCopy := append([]byte(nil), it.Payload...)
 		actualDig := contractv2.PayloadDigest(payloadCopy)
 		if it.Digest != "" && it.Digest != actualDig {
@@ -378,14 +427,27 @@ func (s *SQLiteReliableStore) CommitFactsAndCursor(ctx context.Context, streamKe
 		if retryAt.IsZero() {
 			retryAt = time.Unix(0, 0).UTC()
 		}
+		retryStr := retryAt.Format(time.RFC3339Nano)
 		state := it.State
 		if state == "" {
 			state = "PENDING"
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO outbox_items(stream_key, message_id, topic, payload, digest, created_at, attempts, retry_at, state, result_code)
+		res, err := tx.ExecContext(ctx, `INSERT INTO outbox_items(stream_key, message_id, topic, payload, digest, created_at, attempts, retry_at, state, result_code)
 VALUES(?,?,?,?,?,?,?,?,?,?)`,
-			it.StreamKey, it.MessageID, it.Topic, payloadCopy, dig, created.Format(time.RFC3339Nano), it.Attempts, retryAt.Format(time.RFC3339Nano), state, it.ResultCode); err != nil {
+			it.StreamKey, it.MessageID, it.Topic, payloadCopy, dig, created.Format(time.RFC3339Nano), it.Attempts, retryStr, state, it.ResultCode)
+		if err != nil {
 			return err
+		}
+		if state == "PENDING" {
+			rowID, err := res.LastInsertId()
+			if err != nil {
+				return err
+			}
+			// O(1) stream_heads maintenance: AUTOINCREMENT guarantees the earliest PENDING id is the head.
+			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO stream_heads(stream_key, head_id, retry_at) VALUES(?,?,?)`,
+				it.StreamKey, rowID, retryStr); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -402,6 +464,12 @@ ON CONFLICT(stream_key) DO UPDATE SET source_epoch=excluded.source_epoch, cursor
 		return err
 	}
 	s.refreshDiskStatsLocked()
+	// Hard post-commit WAL bound check: if WAL growth pushed total disk above budget, immediately checkpoint
+	// (never deletes PENDING items!).
+	if s.diag.TotalDiskBytes > s.maxBytes {
+		_ = s.gcStoredLocked(ctx, true)
+		s.refreshDiskStatsLocked()
+	}
 	return nil
 }
 
@@ -419,8 +487,8 @@ func (s *SQLiteReliableStore) GetCursor(ctx context.Context, streamKey string) (
 	return ep, cur, err
 }
 
-// NextPending enforces per-stream single-in-flight fairness (R08): returns at most ONE head-of-line
-// PENDING record per distinct stream_key whose retry_at <= now, ordered by oldest id across streams.
+// NextPending enforces per-stream single-in-flight fairness in O(streams) time via `stream_heads` (R-F04 P0-04).
+// Returns at most ONE head-of-line PENDING record per distinct stream_key whose retry_at <= now.
 func (s *SQLiteReliableStore) NextPending(ctx context.Context, now time.Time, limit int) ([]OutboxItem, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -431,20 +499,12 @@ func (s *SQLiteReliableStore) NextPending(ctx context.Context, now time.Time, li
 		limit = 16
 	}
 	nowStr := now.UTC().Format(time.RFC3339Nano)
-	// Select the earliest PENDING id per stream_key, then filter by retry_at <= now so a backing-off
-	// head-of-line item in stream A never starves healthy stream B!
 	rows, err := s.db.QueryContext(ctx, `
-WITH head AS (
-	SELECT stream_key, MIN(id) AS min_id
-	FROM outbox_items
-	WHERE state = 'PENDING'
-	GROUP BY stream_key
-)
 SELECT o.id, o.stream_key, o.message_id, o.topic, o.payload, o.digest, o.created_at, o.attempts, o.retry_at, o.state, o.result_code
-FROM outbox_items o
-JOIN head h ON o.id = h.min_id
-WHERE o.retry_at <= ?
-ORDER BY o.id ASC
+FROM stream_heads sh
+JOIN outbox_items o ON o.id = sh.head_id
+WHERE sh.retry_at <= ? AND o.state = 'PENDING'
+ORDER BY sh.head_id ASC
 LIMIT ?`, nowStr, limit)
 	if err != nil {
 		return nil, err
@@ -459,7 +519,7 @@ LIMIT ?`, nowStr, limit)
 		if err := rows.Scan(&it.ID, &it.StreamKey, &it.MessageID, &it.Topic, &payload, &it.Digest, &createdStr, &it.Attempts, &retryStr, &it.State, &it.ResultCode); err != nil {
 			return nil, err
 		}
-		it.Payload = append([]byte(nil), payload...) // deep copy
+		it.Payload = append([]byte(nil), payload...)
 		it.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdStr)
 		it.RetryAt, _ = time.Parse(time.RFC3339Nano, retryStr)
 		out = append(out, it)
@@ -473,9 +533,30 @@ func (s *SQLiteReliableStore) MarkRetry(ctx context.Context, messageID string, n
 	if s.closed {
 		return errors.New("sqlite reliable store closed")
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE outbox_items SET attempts = attempts + 1, retry_at = ?, result_code = ? WHERE message_id = ? AND state = 'PENDING'`,
-		nextRetry.UTC().Format(time.RFC3339Nano), code, messageID)
-	return err
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var rowID int64
+	var state string
+	err = tx.QueryRowContext(ctx, `SELECT id, state FROM outbox_items WHERE message_id = ?`, messageID).Scan(&rowID, &state)
+	if errors.Is(err, sql.ErrNoRows) || state != "PENDING" {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	retryStr := nextRetry.UTC().Format(time.RFC3339Nano)
+	if _, err := tx.ExecContext(ctx, `UPDATE outbox_items SET attempts = attempts + 1, retry_at = ?, result_code = ? WHERE id = ?`,
+		retryStr, code, rowID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE stream_heads SET retry_at = ? WHERE head_id = ?`, retryStr, rowID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *SQLiteReliableStore) ApplyAck(ctx context.Context, ack contractv2.DataAckPayload) (bool, error) {
@@ -490,10 +571,11 @@ func (s *SQLiteReliableStore) ApplyAck(ctx context.Context, ack contractv2.DataA
 	}
 	defer tx.Rollback()
 
+	var rowID int64
 	var state, digest, streamKey, topic string
 	var payload []byte
-	err = tx.QueryRowContext(ctx, `SELECT state, digest, stream_key, topic, payload FROM outbox_items WHERE message_id=?`, ack.SourceMessageId).
-		Scan(&state, &digest, &streamKey, &topic, &payload)
+	err = tx.QueryRowContext(ctx, `SELECT id, state, digest, stream_key, topic, payload FROM outbox_items WHERE message_id=?`, ack.SourceMessageId).
+		Scan(&rowID, &state, &digest, &streamKey, &topic, &payload)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -501,7 +583,7 @@ func (s *SQLiteReliableStore) ApplyAck(ctx context.Context, ack contractv2.DataA
 		return false, err
 	}
 	if ack.SourcePayloadDigest != digest {
-		return false, ErrDigestConflict // digest mismatch: never acknowledge wrong message!
+		return false, ErrDigestConflict
 	}
 	if state != "PENDING" {
 		return false, nil // terminal state is immutable
@@ -512,7 +594,7 @@ func (s *SQLiteReliableStore) ApplyAck(ctx context.Context, ack contractv2.DataA
 	switch ack.Result {
 	case "STORED":
 		terminal = true
-		if _, err := tx.ExecContext(ctx, `UPDATE outbox_items SET state='STORED', result_code=?, acked_at=? WHERE message_id=?`, ack.Code, nowStr, ack.SourceMessageId); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE outbox_items SET state='STORED', result_code=?, acked_at=? WHERE id=?`, ack.Code, nowStr, rowID); err != nil {
 			return false, err
 		}
 	case "REJECTED":
@@ -521,16 +603,44 @@ func (s *SQLiteReliableStore) ApplyAck(ctx context.Context, ack contractv2.DataA
 			ack.SourceMessageId, streamKey, topic, payload, digest, ack.Code, nowStr); err != nil {
 			return false, err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE outbox_items SET state='REJECTED', result_code=?, acked_at=? WHERE message_id=?`, ack.Code, nowStr, ack.SourceMessageId); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE outbox_items SET state='REJECTED', result_code=?, acked_at=? WHERE id=?`, ack.Code, nowStr, rowID); err != nil {
 			return false, err
 		}
 	case "RETRY":
 		nextRetry := time.Now().UTC().Add(2 * time.Second).Format(time.RFC3339Nano)
-		if _, err := tx.ExecContext(ctx, `UPDATE outbox_items SET attempts=attempts+1, retry_at=?, result_code=? WHERE message_id=?`, nextRetry, ack.Code, ack.SourceMessageId); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE outbox_items SET attempts=attempts+1, retry_at=?, result_code=? WHERE id=?`, nextRetry, ack.Code, rowID); err != nil {
+			return false, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE stream_heads SET retry_at=? WHERE head_id=?`, nextRetry, rowID); err != nil {
 			return false, err
 		}
 	default:
 		return false, errors.New("unknown DATA_ACK result")
+	}
+
+	// Advance stream_heads in O(log N) via idx_outbox_stream_state(stream_key, state, id).
+	if terminal {
+		var curHead int64
+		hErr := tx.QueryRowContext(ctx, `SELECT head_id FROM stream_heads WHERE stream_key=?`, streamKey).Scan(&curHead)
+		if hErr == nil && curHead == rowID {
+			var nextID int64
+			var nextRetry string
+			nErr := tx.QueryRowContext(ctx, `SELECT id, retry_at FROM outbox_items WHERE stream_key=? AND state='PENDING' ORDER BY id ASC LIMIT 1`, streamKey).
+				Scan(&nextID, &nextRetry)
+			if errors.Is(nErr, sql.ErrNoRows) {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM stream_heads WHERE stream_key=?`, streamKey); err != nil {
+					return false, err
+				}
+			} else if nErr != nil {
+				return false, nErr
+			} else {
+				if _, err := tx.ExecContext(ctx, `UPDATE stream_heads SET head_id=?, retry_at=? WHERE stream_key=?`, nextID, nextRetry, streamKey); err != nil {
+					return false, err
+				}
+			}
+		} else if hErr != nil && !errors.Is(hErr, sql.ErrNoRows) {
+			return false, hErr
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -547,27 +657,31 @@ func (s *SQLiteReliableStore) ApplyAck(ctx context.Context, ack contractv2.DataA
 }
 
 // gcStoredLocked prunes old STORED (already ACKed) receipts beyond retention count and runs
-// a WAL checkpoint so disk usage remains bounded. NEVER deletes PENDING or REJECTED quarantine rows!
+// incremental vacuum + WAL checkpoint so disk usage remains bounded. NEVER deletes PENDING or REJECTED quarantine rows!
 func (s *SQLiteReliableStore) gcStoredLocked(ctx context.Context, aggressive bool) error {
-	keep := s.maxStoredKeep
 	if aggressive {
-		keep = 0
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM outbox_items WHERE state='STORED'`); err != nil {
+			return err
+		}
+		_, _ = s.db.ExecContext(ctx, `PRAGMA incremental_vacuum`)
+		_, _ = s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+		return nil
 	}
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM outbox_items WHERE state='STORED' AND id NOT IN (
-		SELECT id FROM outbox_items WHERE state='STORED' ORDER BY id DESC LIMIT ?
-	)`, keep); err != nil {
+	var cutoffID int64
+	err := s.db.QueryRowContext(ctx, `SELECT id FROM outbox_items WHERE state='STORED' ORDER BY id DESC LIMIT 1 OFFSET ?`, s.maxStoredKeep).Scan(&cutoffID)
+	if err == nil {
+		if _, derr := s.db.ExecContext(ctx, `DELETE FROM outbox_items WHERE state='STORED' AND id <= ?`, cutoffID); derr != nil {
+			return derr
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	if aggressive {
-		_, _ = s.db.ExecContext(ctx, `PRAGMA incremental_vacuum`)
-	} else {
-		_, _ = s.db.ExecContext(ctx, `PRAGMA incremental_vacuum(256)`)
-	}
-	_, _ = s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	_, _ = s.db.ExecContext(ctx, `PRAGMA incremental_vacuum(256)`)
+	_, _ = s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`)
 	return nil
 }
 
-// ReclaimStored explicitly triggers bounded STORED-receipt GC + WAL truncation checkpoint.
+// ReclaimStored explicitly triggers bounded STORED-receipt GC + incremental vacuum + WAL truncation checkpoint.
 func (s *SQLiteReliableStore) ReclaimStored(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -610,26 +724,34 @@ func (s *SQLiteReliableStore) Close() error {
 	s.closed = true
 	_, _ = s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 	err := s.db.Close()
-	_ = os.Remove(s.lockPath)
+	if s.lock != nil {
+		if uerr := s.lock.Unlock(); uerr != nil && err == nil {
+			err = uerr
+		}
+		s.lock = nil
+	}
 	return err
 }
 
 // MigrateFileToSQLite performs a controlled, auditable migration from an existing FileReliableStore
-// directory into a new SQLiteReliableStore directory (R08):
+// directory into a SQLiteReliableStore directory (R08 / P1-09):
 //   - opens the FileReliableStore snapshot (leaves reliable_store.json untouched/read-only);
-//   - copies all cursors and outbox items into SQLiteReliableStore;
-//   - reconciles exact item counts, messageIDs, digests, states, and cursors;
-//   - fails closed without modifying the original FileReliableStore on any mismatch.
-func MigrateFileToSQLite(ctx context.Context, fileDir, sqliteDir string, maxBytes int64) (int, error) {
+//   - copies all cursors, outbox items, and rejected_quarantine rows into SQLiteReliableStore;
+//   - reconciles exact item counts, messageIDs, digests, states, quarantined count, cursors, and stream_heads;
+//   - fails closed on any error or mismatch without modifying the source FileReliableStore.
+func MigrateFileToSQLite(ctx context.Context, fileDir, sqliteDir string, maxBytes int64) (MigrationReport, error) {
+	if filepath.Clean(fileDir) == filepath.Clean(sqliteDir) {
+		return MigrationReport{}, errors.New("source fileDir and target sqliteDir must be distinct directories for safe rollback")
+	}
 	fs, err := OpenFileReliableStore(fileDir, maxBytes)
 	if err != nil {
-		return 0, fmt.Errorf("open source FileReliableStore: %w", err)
+		return MigrationReport{}, fmt.Errorf("open source FileReliableStore: %w", err)
 	}
 	defer fs.Close()
 
 	sq, err := OpenSQLiteReliableStore(sqliteDir, maxBytes)
 	if err != nil {
-		return 0, fmt.Errorf("open target SQLiteReliableStore: %w", err)
+		return MigrationReport{}, fmt.Errorf("open target SQLiteReliableStore: %w", err)
 	}
 	defer sq.Close()
 
@@ -658,42 +780,86 @@ func MigrateFileToSQLite(ctx context.Context, fileDir, sqliteDir string, maxByte
 
 	for sk, cur := range cursors {
 		if err := sq.CommitFactsAndCursor(ctx, sk, cur.Epoch, "", cur.Cursor, nil); err != nil {
-			return 0, fmt.Errorf("migrate cursor %s: %w", sk, err)
-		}
-	}
-	for _, it := range items {
-		if err := sq.CommitFactsAndCursor(ctx, it.StreamKey, "", "", "", []OutboxItem{it}); err != nil {
-			return 0, fmt.Errorf("migrate item %s: %w", it.MessageID, err)
-		}
-		if it.State == "REJECTED" {
-			// Record quarantine copy cleanly for already-rejected items.
-			_, _ = sq.db.ExecContext(ctx, `INSERT OR IGNORE INTO rejected_quarantine(message_id, stream_key, topic, payload, digest, result_code, rejected_at) VALUES(?,?,?,?,?,?,?)`,
-				it.MessageID, it.StreamKey, it.Topic, it.Payload, it.Digest, it.ResultCode, time.Now().UTC().Format(time.RFC3339Nano))
+			return MigrationReport{}, fmt.Errorf("migrate cursor %s: %w", sk, err)
 		}
 	}
 
-	// Strict reconciliation: verify every cursor & every item (messageID + digest + state).
+	var wantPending, wantStored, wantRejected int
+	for _, it := range items {
+		if err := sq.CommitFactsAndCursor(ctx, it.StreamKey, "", "", "", []OutboxItem{it}); err != nil {
+			return MigrationReport{}, fmt.Errorf("migrate item %s: %w", it.MessageID, err)
+		}
+		switch it.State {
+		case "PENDING", "":
+			wantPending++
+		case "STORED":
+			wantStored++
+		case "REJECTED":
+			wantRejected++
+			if _, err := sq.db.ExecContext(ctx, `INSERT OR IGNORE INTO rejected_quarantine(message_id, stream_key, topic, payload, digest, result_code, rejected_at) VALUES(?,?,?,?,?,?,?)`,
+				it.MessageID, it.StreamKey, it.Topic, it.Payload, it.Digest, it.ResultCode, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+				return MigrationReport{}, fmt.Errorf("migrate rejected quarantine %s: %w", it.MessageID, err)
+			}
+		}
+	}
+
+	// Reconcile stream_heads cleanly after bulk migration.
+	if err := rebuildStreamHeads(ctx, sq.db); err != nil {
+		return MigrationReport{}, fmt.Errorf("reconcile stream_heads: %w", err)
+	}
+
+	// Strict reconciliation: cursors + total items + per-item (digest, state) + quarantine count + pending count.
 	for sk, cur := range cursors {
 		gotEp, gotCur, err := sq.GetCursor(ctx, sk)
 		if err != nil || gotEp != cur.Epoch || gotCur != cur.Cursor {
-			return 0, fmt.Errorf("cursor reconciliation mismatch for %s: want (%s,%s) got (%s,%s)", sk, cur.Epoch, cur.Cursor, gotEp, gotCur)
+			return MigrationReport{}, fmt.Errorf("cursor reconciliation mismatch for %s: want (%s,%s) got (%s,%s)", sk, cur.Epoch, cur.Cursor, gotEp, gotCur)
 		}
 	}
 	var count int
 	if err := sq.db.QueryRowContext(ctx, `SELECT count(*) FROM outbox_items`).Scan(&count); err != nil {
-		return 0, err
+		return MigrationReport{}, err
 	}
 	if count != len(items) {
-		return 0, fmt.Errorf("item count reconciliation mismatch: want %d got %d", len(items), count)
+		return MigrationReport{}, fmt.Errorf("item count reconciliation mismatch: want %d got %d", len(items), count)
 	}
 	for _, it := range items {
 		var gotDig, gotState string
 		if err := sq.db.QueryRowContext(ctx, `SELECT digest, state FROM outbox_items WHERE message_id=?`, it.MessageID).Scan(&gotDig, &gotState); err != nil {
-			return 0, fmt.Errorf("reconcile item %s: %w", it.MessageID, err)
+			return MigrationReport{}, fmt.Errorf("reconcile item %s: %w", it.MessageID, err)
 		}
-		if gotDig != it.Digest || gotState != it.State {
-			return 0, fmt.Errorf("reconcile mismatch for %s: want (%s,%s) got (%s,%s)", it.MessageID, it.Digest, it.State, gotDig, gotState)
+		wantState := it.State
+		if wantState == "" {
+			wantState = "PENDING"
+		}
+		if gotDig != it.Digest || gotState != wantState {
+			return MigrationReport{}, fmt.Errorf("reconcile mismatch for %s: want (%s,%s) got (%s,%s)", it.MessageID, it.Digest, wantState, gotDig, gotState)
 		}
 	}
-	return len(items), nil
+	qCnt, err := sq.QuarantinedCount(ctx)
+	if err != nil {
+		return MigrationReport{}, fmt.Errorf("reconcile quarantine count: %w", err)
+	}
+	if int(qCnt) != wantRejected {
+		return MigrationReport{}, fmt.Errorf("quarantine count reconciliation mismatch: want %d got %d", wantRejected, qCnt)
+	}
+	pCnt, err := sq.Depth(ctx)
+	if err != nil {
+		return MigrationReport{}, fmt.Errorf("reconcile pending count: %w", err)
+	}
+	if int(pCnt) != wantPending {
+		return MigrationReport{}, fmt.Errorf("pending count reconciliation mismatch: want %d got %d", wantPending, pCnt)
+	}
+
+	diag := sq.Diagnostics()
+	return MigrationReport{
+		SourceFileDir:    fileDir,
+		TargetSQLiteDir:  sqliteDir,
+		MigratedItems:    len(items),
+		PendingItems:     wantPending,
+		StoredItems:      wantStored,
+		QuarantinedItems: wantRejected,
+		CursorsMigrated:  len(cursors),
+		SQLiteVersion:    diag.Version,
+		IntegrityCheck:   diag.IntegrityCheck,
+	}, nil
 }

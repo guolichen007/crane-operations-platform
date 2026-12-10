@@ -29,6 +29,7 @@ services:
       FLEET_FILE: /fixture/fleet.json
       CERT_DIR: /fixture/cloud
       SSL_CERT_FILE: /fixture/ingress/ca.crt
+      CRANE_EXTERNAL_REVOCATION_FILE: /fixture/recovery/external-revocations.json
     volumes: !override
       - a1-fixture:/fixture:ro
     depends_on:

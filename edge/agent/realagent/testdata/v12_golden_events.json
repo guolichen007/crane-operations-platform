@@ -1,7 +1,7 @@
 {
-  "schemaVersion": "1.2",
+  "schemaVersion": 1,
   "assetDeviceId": "ASSET-GOLD-001",
-  "nextCursor": "cur-003",
+  "nextCursor": "cur-002",
   "hasMore": false,
   "events": [
     {
@@ -18,17 +18,8 @@
       "cursor": "cur-002",
       "pointCode": "P001",
       "kind": "EVENT",
-      "code": "MODE_SWITCH",
-      "text": "切换至自动模式（普通事件，非故障恢复）",
-      "occurredAt": "2026-12-09T08:29:30Z"
-    },
-    {
-      "eventId": "ev-003",
-      "cursor": "cur-003",
-      "pointCode": "P001",
-      "kind": "CLEARED",
-      "code": "OVERLOAD",
-      "text": "过载解除",
+      "code": "OVERLOAD_RECOVERED_OR_MODE",
+      "text": "原V1.2规范恢复或一般事件（保留为INFORMATION，绝不强转为CLEARED，亦不静默丢弃）",
       "occurredAt": "2026-12-09T08:30:00Z"
     }
   ]
